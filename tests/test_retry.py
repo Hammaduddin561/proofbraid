@@ -60,7 +60,11 @@ class TestRetry(unittest.TestCase):
                          ["meta", "meta"])
         retry_prompt = chat.call_args_list[1].args[2]
         self.assertIn("FAILED VERIFICATION", retry_prompt)
-        self.assertIn("return a + b + 2", retry_prompt)
+        self.assertIn("FAILING CONTEXT:", retry_prompt)
+        self.assertIn("add", retry_prompt)
+        self.assertIn("callers: double", retry_prompt)
+        self.assertNotIn("return a + b + 2", retry_prompt)
+        self.assertNotIn('"content"', retry_prompt)
         hyps = store.load_hypotheses(self.repo)
         self.assertEqual([(h.verified, h.attempts_used) for h in hyps],
                          [(True, 2)])
@@ -103,7 +107,8 @@ class TestRetry(unittest.TestCase):
         self.assertEqual(chat.call_args_list[1].args[1],
                          propose_mod.DIFF_SYSTEM_PROMPT)
         self.assertIn("unified diffs", chat.call_args_list[1].args[2])
-        self.assertIn("return a + b + 2", chat.call_args_list[1].args[2])
+        self.assertIn("FAILING CONTEXT:", chat.call_args_list[1].args[2])
+        self.assertNotIn("return a + b + 2", chat.call_args_list[1].args[2])
         self.assertEqual((self.repo / "calc.py").read_text(), self.source)
 
     def test_retry_is_clamped_to_five(self):

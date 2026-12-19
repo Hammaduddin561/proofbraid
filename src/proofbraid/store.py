@@ -1,7 +1,8 @@
 """Hypothesis memory with eviction.
 
 A hypothesis is one proposed change: the task, the files it touched, the
-content hashes it was verified against, and whether verification passed.
+content hashes it was verified against, the unified diff, which oracle
+accepted or rejected it, and whether verification passed.
 The rule that makes this a *memory* instead of a log:
 
 - When a hypothesis for a task verifies, every older hypothesis touching
@@ -19,7 +20,7 @@ from __future__ import annotations
 import json
 import time
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 
@@ -33,6 +34,8 @@ class Hypothesis:
     failures: list[str] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
     attempts_used: int = 1
+    diff: str = ""
+    oracle: str = ""
 
 
 def hypotheses_path(root: Path) -> Path:
@@ -43,7 +46,11 @@ def load_hypotheses(root: Path) -> list[Hypothesis]:
     path = hypotheses_path(root)
     if not path.exists():
         return []
-    return [Hypothesis(**h) for h in json.loads(path.read_text(encoding="utf-8"))]
+    known = {item.name for item in fields(Hypothesis)}
+    loaded = []
+    for raw in json.loads(path.read_text(encoding="utf-8")):
+        loaded.append(Hypothesis(**{key: raw[key] for key in known if key in raw}))
+    return loaded
 
 
 def save_hypotheses(root: Path, hypotheses: list[Hypothesis]) -> None:
@@ -62,6 +69,8 @@ def record_hypothesis(
     verified: bool,
     failures: list[str] | None = None,
     attempts_used: int = 1,
+    diff: str = "",
+    oracle: str = "",
 ) -> Hypothesis:
     """Save a hypothesis; on verified success, evict superseded ones."""
     hypotheses = load_hypotheses(root)
@@ -80,6 +89,8 @@ def record_hypothesis(
         verified=verified,
         failures=failures or [],
         attempts_used=attempts_used,
+        diff=diff,
+        oracle=oracle,
     )
     hypotheses.append(hyp)
     save_hypotheses(root, hypotheses)
