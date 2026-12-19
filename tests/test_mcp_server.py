@@ -55,6 +55,16 @@ class TestMcpServer(unittest.TestCase):
         self.assertEqual(payload["result"], "fail")
         self.assertTrue(any("tests failed" in f for f in payload["failures"]))
 
+    def test_propose_change_forwards_diff_and_retry(self):
+        with mock.patch.object(propose_mod, "run_propose",
+                               return_value={"ok": True}) as run:
+            [resp] = _rpc(_call("propose_change", {
+                "repo_path": str(SAMPLE), "task": "fix add",
+                "diff": True, "retry": 3}))
+        self.assertFalse(resp["result"]["isError"])
+        self.assertEqual(run.call_args.kwargs["diff"], True)
+        self.assertEqual(run.call_args.kwargs["retry"], 3)
+
     def test_propose_change_runs_propose_flow(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"

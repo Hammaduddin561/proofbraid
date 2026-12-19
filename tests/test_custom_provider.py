@@ -78,6 +78,7 @@ class TestCustomProvider(unittest.TestCase):
                 report = propose_mod.run_propose(SAMPLE, "fix add",
                                                  provider="custom")
                 self.assertFalse(report["ok"])
+                self.assertIn(missing, report["error"])
                 self.assertIn(missing, report["provider_attempts"][0]["error"])
                 urlopen.assert_not_called()
 
