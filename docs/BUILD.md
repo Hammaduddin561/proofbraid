@@ -1,5 +1,9 @@
 # Proofbraid: Build Doc
 
+> Historical notes from the Oct 2026 hackathon build. Current behavior,
+> providers, and limits are in the README. This file is not kept in
+> lockstep with the code.
+
 Submission target: Meta Global AI Developer Hackathon, Indie Dev Track.
 Deadline: Nov 4, 9:00 PM ET = Nov 5, 7:30 AM IST. Our target: Nov 4 evening IST.
 

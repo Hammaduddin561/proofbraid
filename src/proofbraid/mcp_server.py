@@ -54,9 +54,15 @@ def _verify_repo(args: dict) -> dict:
 
 def _propose_change(args: dict) -> dict:
     # run_propose only applies after a verified pass, exactly like the CLI.
+    try:
+        retry = int(args.get("retry", 1))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("retry must be an integer") from exc
     return propose_mod.run_propose(
         _repo(args), args["task"], apply=args.get("apply") is True,
         provider=args.get("provider") or "meta",
+        diff=args.get("diff") is True,
+        retry=retry,
     )
 
 
@@ -103,6 +109,10 @@ TOOLS = {
             apply={"type": "boolean", "required": False,
                    "description": "write to the real repo after a verified "
                                   "pass (default false)"},
+            diff={"type": "boolean", "required": False,
+                  "description": "request strict unified diffs (default false)"},
+            retry={"type": "integer", "required": False,
+                   "description": "total attempts, 1 to 5 (default 1)"},
         ),
     ),
     "list_hypotheses": (
