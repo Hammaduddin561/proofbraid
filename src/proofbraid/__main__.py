@@ -82,7 +82,8 @@ def _cmd_daemon(args) -> int:
 def _cmd_hypotheses(args) -> int:
     for hyp in store.load_hypotheses(Path(args.repo)):
         status = "verified" if hyp.verified else "FAILED"
-        print(f"{hyp.id} [{status}] {hyp.task} :: {', '.join(hyp.files)}")
+        oracle = f" oracle={hyp.oracle}" if hyp.oracle else ""
+        print(f"{hyp.id} [{status}] {hyp.task} :: {', '.join(hyp.files)}{oracle}")
     return 0
 
 
