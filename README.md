@@ -45,10 +45,18 @@ What `propose` does:
    that does not match, unsafe path, or a file deletion) fails the whole
    proposal with a clear message, and nothing is partly applied.
 4. It runs verification on the temp copy: `py_compile`, a linter when one
-   is installed, and pytest or unittest when tests exist.
-5. On a pass it saves the hypothesis, evicts superseded ones, and applies
-   the change only with `--apply`. On a failure it reports the reasons and
-   leaves the real repo untouched.
+   is installed, and pytest or unittest when tests exist. The acceptance
+   oracle is the repo's pre-existing tests, with any test file the model
+   added or edited quarantined for that run. Those model-touched tests are
+   checked afterwards and cannot be the reason a production change passes.
+   A test-only proposal can still land when the new tests pass against the
+   current code. A new bare call or import in a production file fails the
+   attempt when it does not resolve to a builtin, a symbol in the graph, or
+   a name defined in the proposal.
+5. On a pass it saves the hypothesis, including the unified diff and which
+   oracle ran, evicts superseded ones, and applies the change only with
+   `--apply`. On a failure it reports the reasons and leaves the real repo
+   untouched.
 
 The prompt includes the current text of each related file, capped at
 24,000 characters, so a full-file rewrite can preserve bytes the model
@@ -63,14 +71,15 @@ shards when it re-indexes. Superseded hypotheses are removed; `hypotheses`
 lists what is still recorded.
 
 `--retry N` allows up to N total attempts (default 1, capped at 5). When
-an attempt fails verification, the task, the failed proposal and the
-failure output (cut to 4000 characters) go back to the same provider,
-which is asked for a corrected proposal in the same format (full files,
-or diffs with `--diff`). Every attempt is checked in its own fresh temp
-copy against the repo's own tests, and `--apply` only fires after a
-verified pass. The result JSON adds `attempts_used` and a per attempt
-`attempts` list. Retries are bounded; there is no promise that the model
-converges on a fix.
+an attempt fails verification, the same provider is asked again. The
+follow-up includes the original prompt, the symbol named by the failure
+plus its callers and callees, and the verifier output (cut to 4000
+characters). It does not resend the rejected file body. The reply stays
+in the same format (full files, or diffs with `--diff`). Every attempt
+is checked in its own fresh temp copy, and `--apply` only fires after a
+verified pass. The result JSON adds `oracle`, `attempts_used`, and a per
+attempt `attempts` list. Retries are bounded; there is no promise that
+the model converges on a fix.
 
 ```bash
 proofbraid propose examples/sample_repo "fix the off by one in add()" --retry 3
@@ -226,4 +235,8 @@ the repo. They are not configured or tested live. Verification runs locally, and
   It notices new Python files as well as edits and deletions.
 - Symlinked files and directories are not indexed or edited.
 - `propose` lints the files it would change. `verify` lints the repo.
+- A production change is not accepted on the strength of a test the model
+  added or edited. Pre-existing tests are quarantined from that edit and
+  run first. Test-only edits can land when they pass against the current
+  code. New bare calls and imports in production files must resolve.
 

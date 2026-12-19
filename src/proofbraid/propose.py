@@ -4,6 +4,9 @@ Safety invariant: the real repo is NEVER written unless verification
 passed AND the user passed --apply. By default this is dry-run: the
 proposal is verified in a disposable copy and the outcome is reported.
 Optional diff mode validates and applies all hunks in memory first.
+A production change is accepted only when the repo's pre-existing tests
+pass with any model-written tests quarantined. A new call or import that
+the graph and the proposal cannot resolve fails the attempt.
 File paths must stay inside the repo. Absolute paths, parent segments,
 backslashes, and symlinks are rejected, and writes never follow a symlink
 out of the tree.
@@ -18,8 +21,8 @@ so, when Modal is not configured).
 
 from __future__ import annotations
 
+import difflib
 import hashlib
-import json
 import re
 import shutil
 import sys
@@ -350,7 +353,7 @@ def run_propose(root: Path, task: str, apply: bool = False,
             try:
                 proposal = providers.chat_json(
                     provider_used, system,
-                    build_retry_prompt(prompt, files, last_error, diff))
+                    build_retry_prompt(prompt, last_error, diff, graph))
             except providers.ProviderError as exc:
                 report = {"ok": False, "error": str(exc), **base, "usage": usage}
                 log.append({"attempt": number, "ok": False,
@@ -359,7 +362,7 @@ def run_propose(root: Path, task: str, apply: bool = False,
             usage = dict(providers.LAST_USAGE)
         files = proposal.get("files", []) if isinstance(proposal, dict) else []
         report = _attempt(root, task, files, diff, sandbox, apply,
-                          {**base, "usage": usage}, number)
+                          {**base, "usage": usage}, number, graph)
         if report["ok"]:
             log.append({"attempt": number, "ok": True})
             break
@@ -370,22 +373,35 @@ def run_propose(root: Path, task: str, apply: bool = False,
         if report.pop("_fatal", False):
             break
     hashes = report.pop("_hashes", {})
+    diff_text = report.pop("_diff", "")
+    oracle_name = report.pop("_oracle", "")
     if not report["ok"] and ("failures" in report or retry > 1):
         store.record_hypothesis(
             root, task, report.get("files", []), hashes, verified=False,
             failures=report.get("failures") or [report["error"]],
             attempts_used=len(log),
+            diff=diff_text,
+            oracle=oracle_name,
         )
+    if oracle_name:
+        report["oracle"] = oracle_name
     report.update(attempts_used=len(log), attempts=log)
     return report
 
 
-def build_retry_prompt(prompt: str, files: list, error: str, diff: bool) -> str:
-    """Follow-up prompt after a failed attempt, in the original output mode."""
+def build_retry_prompt(prompt: str, error: str, diff: bool,
+                       graph: graph_mod.Graph) -> str:
+    """Ask for a corrected proposal without resending the rejected JSON.
+
+    The original prompt still carries the current files. The follow-up adds
+    the symbol the verifier named, its callers and callees, and the verifier
+    output. The rejected file body is not repeated.
+    """
     kind = "unified diffs" if diff else "full file contents"
+    context = graph_mod.failure_context(graph, error)
     return (
-        f"{prompt}\n\nYOUR PREVIOUS PROPOSAL ({kind}) FAILED VERIFICATION:\n"
-        f"{json.dumps({'files': files}, indent=2)}\n\n"
+        f"{prompt}\n\nTHE PREVIOUS PROPOSAL FAILED VERIFICATION.\n"
+        f"{context}\n\n"
         f"VERIFICATION OUTPUT:\n{error[:RETRY_ERROR_LIMIT]}\n\n"
         f"Fix the reported problem and return a corrected proposal as "
         f"{kind}, in exactly the same JSON format as before. Any diff must "
@@ -393,8 +409,67 @@ def build_retry_prompt(prompt: str, files: list, error: str, diff: bool) -> str:
     )
 
 
+DIFF_STORE_LIMIT = 100_000
+
+
+def _unified_diff(root: Path, contents: dict[str, str]) -> str:
+    """Unified diff of a proposal against the real repo, capped for storage."""
+    chunks = []
+    for rel in sorted(contents):
+        src = contained_path(root, rel)
+        old = ""
+        if src is not None and src.is_file():
+            old = src.read_text(encoding="utf-8", errors="replace")
+        chunks.append("".join(difflib.unified_diff(
+            old.splitlines(keepends=True),
+            contents[rel].splitlines(keepends=True),
+            fromfile=f"a/{rel}",
+            tofile=f"b/{rel}",
+        )))
+    text = "".join(chunks)
+    if len(text) <= DIFF_STORE_LIMIT:
+        return text
+    return text[:DIFF_STORE_LIMIT] + "\n...[diff truncated]\n"
+
+
+def _content_hashes(contents: dict[str, str]) -> dict[str, str]:
+    return {
+        rel: hashlib.sha256(text.encode("utf-8")).hexdigest()
+        for rel, text in contents.items()
+    }
+
+
+def _repo_has_tests(root: Path) -> bool:
+    if (root / "tests").is_dir() or (root / "test").is_dir():
+        return True
+    for path in graph_mod.iter_python_files(root):
+        if graph_mod.is_test_rel(path.relative_to(root).as_posix()):
+            return True
+    return False
+
+
+def _quarantine_tests(real_root: Path, tmp_path: Path, rels: list[str]) -> None:
+    """Put the pre-existing tests back and drop tests the proposal added."""
+    for rel in rels:
+        dest = contained_path(tmp_path, rel)
+        if dest is None:
+            continue
+        src = contained_path(real_root, rel)
+        if src is not None and src.is_file():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(src.read_bytes())
+        elif dest.is_file():
+            dest.unlink()
+
+
+def _restore_tests(tmp_path: Path, contents: dict[str, str], rels: list[str]) -> None:
+    for rel in rels:
+        _write_inside(tmp_path, rel, contents[rel].encode("utf-8"))
+
+
 def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
-             apply: bool, base: dict, attempt: int) -> dict:
+             apply: bool, base: dict, attempt: int,
+             graph: graph_mod.Graph) -> dict:
     """Stage one proposal in a fresh temp copy and verify it. Records and
     applies only on a verified pass; failures are left to the caller."""
     provider_used = base["provider"]
@@ -484,20 +559,75 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
                             "error": f"unsafe or empty file entry: {rel!r} ({exc})",
                             "provider": provider_used, "mode": mode}
                 changed.append(rel)
-        if sandbox == "modal":
-            failures, via = sandbox_mod.verify_in_sandbox(
-                tmp_path, lint_paths=changed)
-        elif sandbox == "local":
-            failures, via = verify.verify_repo(tmp_path, lint_paths=changed), "local"
-        else:
-            return {"ok": False, "error": f"unknown sandbox {sandbox!r}",
-                    "provider": provider_used, "mode": mode, "_fatal": True}
-        if failures:
+        diff_text = _unified_diff(root, new_contents)
+        content_hashes = _content_hashes(new_contents)
+        unresolved = graph_mod.unresolved_references(root, graph, new_contents)
+        if unresolved:
+            return {"ok": False, "verified": False, "files": changed,
+                    "failures": unresolved, "provider": provider_used,
+                    "provider_attempts": attempts, "usage": usage,
+                    "mode": mode, "_hashes": content_hashes,
+                    "_diff": diff_text, "_oracle": "unresolved_references"}
+
+        def _checked(sandbox_name: str):
+            if sandbox_name == "modal":
+                return sandbox_mod.verify_in_sandbox(tmp_path, lint_paths=changed)
+            if sandbox_name == "local":
+                return verify.verify_repo(tmp_path, lint_paths=changed), "local"
+            return None
+
+        def _rejected(failures: list[str], via: str, oracle_name: str) -> dict:
             return {"ok": False, "verified": False, "files": changed,
                     "failures": failures, "provider": provider_used,
                     "verified_via": via, "provider_attempts": attempts,
-                    "usage": usage, "mode": mode,
-                    "_hashes": _hashes(tmp_path, changed)}
+                    "usage": usage, "mode": mode, "_hashes": content_hashes,
+                    "_diff": diff_text, "_oracle": oracle_name}
+
+        test_rels = [rel for rel in changed if graph_mod.is_test_rel(rel)]
+        prod_rels = [rel for rel in changed if rel not in test_rels]
+        # Production edits are judged by the tests that already existed.
+        # Model-written tests are put back only after that run passes, and
+        # a failure there cannot be overruled by the tests the model wrote.
+        if prod_rels and test_rels:
+            _quarantine_tests(root, tmp_path, test_rels)
+        checked = _checked(sandbox)
+        if checked is None:
+            return {"ok": False, "error": f"unknown sandbox {sandbox!r}",
+                    "provider": provider_used, "mode": mode, "_fatal": True}
+        failures, via = checked
+        if failures:
+            oracle_name = ("test_edit_on_unchanged_code"
+                           if test_rels and not prod_rels else "pre_existing_tests")
+            if not test_rels and not _repo_has_tests(root):
+                oracle_name = "compile_lint"
+            return _rejected(failures, via, oracle_name)
+        if prod_rels and test_rels:
+            try:
+                _restore_tests(tmp_path, new_contents, test_rels)
+            except (OSError, ValueError) as exc:
+                return {"ok": False, "error": f"could not restore proposed tests: {exc}",
+                        "provider": provider_used, "mode": mode,
+                        "files": changed, "_hashes": content_hashes,
+                        "_diff": diff_text, "_oracle": "model_tests"}
+            checked = _checked(sandbox)
+            if checked is None:
+                return {"ok": False, "error": f"unknown sandbox {sandbox!r}",
+                        "provider": provider_used, "mode": mode, "_fatal": True}
+            failures, via = checked
+            if failures:
+                noted = [
+                    "model-touched tests failed (they are not the acceptance oracle):\n"
+                    + item for item in failures
+                ]
+                return _rejected(noted, via, "model_tests")
+            oracle_name = ("pre_existing_tests" if _repo_has_tests(root)
+                           else "compile_lint") + "+model_tests_checked"
+        elif test_rels:
+            oracle_name = "test_edit_on_unchanged_code"
+        elif _repo_has_tests(root):
+            oracle_name = "pre_existing_tests"
+        else:
+            oracle_name = "compile_lint"
         staged: list[tuple[Path, Path]] = []
         if apply:
             for rel in changed:
@@ -511,8 +641,8 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
                             "mode": mode}
                 staged.append((src, dest))
         hyp = store.record_hypothesis(
-            root, task, changed, _hashes(tmp_path, changed), verified=True,
-            attempts_used=attempt,
+            root, task, changed, content_hashes, verified=True,
+            attempts_used=attempt, diff=diff_text, oracle=oracle_name,
         )
         if apply:
             try:
@@ -532,7 +662,7 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
             if refreshed is not None:
                 _refresh_vectors(refreshed)
         return {"ok": True, "verified": True, "files": changed,
-                "hypothesis": hyp.id, "applied": apply,
+                "hypothesis": hyp.id, "applied": apply, "oracle": oracle_name,
                 "provider": provider_used, "verified_via": via,
                 "aux_summary": aux_mod.summarize_hypothesis(task, changed),
                 "provider_attempts": attempts, "usage": usage, "mode": mode}
