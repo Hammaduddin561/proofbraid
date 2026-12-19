@@ -4,6 +4,9 @@ Safety invariant: the real repo is NEVER written unless verification
 passed AND the user passed --apply. By default this is dry-run: the
 proposal is verified in a disposable copy and the outcome is reported.
 Optional diff mode validates and applies all hunks in memory first.
+File paths must stay inside the repo. Absolute paths, parent segments,
+backslashes, and symlinks are rejected, and writes never follow a symlink
+out of the tree.
 
 All-partner wiring: the proposer is chosen by provider. "meta" (default)
 is the primary path; "baseten" is the open-weights path; "fireworks" is
@@ -39,28 +42,41 @@ def _refresh_vectors(graph) -> None:
         pass
 
 SYSTEM_PROMPT = (
-    "You are a precise coding assistant. You will receive a task and the "
-    "structurally related code spans from a real repository (symbols, "
-    "their files, and what they call). Rewrite ONLY the files that need "
-    "to change. Reply with a single JSON object: {\"files\": [{\"path\": "
-    "\"relative/path.py\", \"content\": \"full new file content\"}]}. "
-    "Do not invent functions, imports, or interfaces that are not in the "
-    "spans you were given. Preserve everything else byte for byte."
+    "You are a precise coding assistant. You will receive a task, the "
+    "structurally related symbols, and the current contents of their files. "
+    "Rewrite ONLY the files that need to change. Reply with a single JSON "
+    "object: {\"files\": [{\"path\": \"relative/path.py\", \"content\": "
+    "\"full new file content\"}]}. Do not invent functions, imports, or "
+    "interfaces that are not in the files you were given. Return each file "
+    "complete, preserving every byte you were shown outside the requested "
+    "change."
 )
 
 MAX_RETRY = 5
 RETRY_ERROR_LIMIT = 4000
+PROMPT_FILE_CHAR_CAP = 24_000
+
+_COPY_SKIP_NAMES = {
+    ".proofbraid",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "node_modules",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
+}
 
 DIFF_SYSTEM_PROMPT = (
-    "You are a precise coding assistant. You will receive a task and the "
-    "structurally related code spans from a real repository (symbols, "
-    "their files, and what they call). Rewrite ONLY the files that need "
-    "to change. Reply with a single JSON object: {\"files\": [{\"path\": "
-    "\"relative/path.py\", \"diff\": \"unified diff\"}]}. Each diff "
-    "must contain exactly one --- a/path and +++ b/path header pair, "
-    "followed by valid @@ hunk headers. Use /dev/null only as the old "
-    "path for a new file; do not "
-    "delete files. Include no prose outside the JSON object."
+    "You are a precise coding assistant. You will receive a task, the "
+    "structurally related symbols, and the current contents of their files. "
+    "Rewrite ONLY the files that need to change. Reply with a single JSON "
+    "object: {\"files\": [{\"path\": \"relative/path.py\", \"diff\": "
+    "\"unified diff\"}]}. Each diff must contain exactly one --- a/path "
+    "and +++ b/path header pair, followed by valid @@ hunk headers. "
+    "Context lines must match the current file exactly. Use /dev/null only "
+    "as the old path for a new file; do not delete files. Include no prose "
+    "outside the JSON object."
 )
 
 
@@ -155,28 +171,116 @@ def apply_unified_diff(original: str, diff: str) -> str:
     return updated
 
 
+def _copy_ignore(directory: str, names: list[str]) -> set[str]:
+    """Skip secrets, heavy caches, and symlinks when cloning into the sandbox."""
+    skipped = set()
+    for name in names:
+        path = Path(directory) / name
+        if (name in _COPY_SKIP_NAMES or name == ".env" or name.startswith(".env.")
+                or path.is_symlink()):
+            skipped.add(name)
+    return skipped
+
+
+def _unsafe_rel_reason(rel: object) -> str | None:
+    """Why ``rel`` cannot name a file inside a repo, or None if the shape is safe."""
+    if not isinstance(rel, str) or not rel or any(ch in rel for ch in "\0\n\r\\"):
+        return "unsafe file path"
+    path = Path(rel)
+    windows_path = PureWindowsPath(rel)
+    if (path.is_absolute() or windows_path.is_absolute() or windows_path.drive
+            or ".." in path.parts or ".." in windows_path.parts or not path.parts):
+        return "unsafe file path"
+    # Directories the sandbox copy skips, plus git metadata. Verifying a
+    # change there would not see the real tree, and applying it could write
+    # hooks or secrets.
+    for part in path.parts:
+        if (part == ".git" or part in _COPY_SKIP_NAMES or part == ".env"
+                or part.startswith(".env.")):
+            return "unsafe file path"
+    return None
+
+
+def contained_path(root: Path, rel: str) -> Path | None:
+    """Path of ``root/rel`` when it stays inside root and does not follow a symlink."""
+    if _unsafe_rel_reason(rel):
+        return None
+    root_resolved = root.resolve()
+    current = root_resolved
+    for part in Path(rel).parts:
+        if part in ("", "."):
+            continue
+        current = current / part
+        if current.is_symlink():
+            return None
+    try:
+        resolved = current.resolve()
+    except OSError:
+        return None
+    if resolved != root_resolved and root_resolved not in resolved.parents:
+        return None
+    return current
+
+
+def _real_path_blocked(root: Path, rel: object) -> bool:
+    if not isinstance(rel, str) or _unsafe_rel_reason(rel):
+        return True
+    return contained_path(root, rel) is None
+
+
+def _write_inside(root: Path, rel: str, data: bytes) -> None:
+    target = contained_path(root, rel)
+    if target is None:
+        raise ValueError("unsafe file path")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
+
+
+def _file_for_prompt(path: Path) -> str:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "(unreadable)"
+    if len(text) <= PROMPT_FILE_CHAR_CAP:
+        return text
+    omitted = len(text) - PROMPT_FILE_CHAR_CAP
+    return (
+        text[:PROMPT_FILE_CHAR_CAP]
+        + f"\n\n...[truncated {omitted} characters. This tail is still in the "
+        "file. Do not drop it. Prefer a unified diff, or copy the omitted "
+        "bytes from the repository unchanged.]\n"
+    )
+
+
 def _hashes(root: Path, files: list[str]) -> dict[str, str]:
     out = {}
     for rel in files:
-        path = root / rel
-        if path.exists():
+        path = contained_path(root, rel)
+        if path is not None and path.is_file():
             out[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
     return out
 
 
 def build_prompt(task: str, spans: list[graph_mod.Symbol], root: Path) -> str:
-    parts = [f"TASK: {task}\n", "RELATED CODE SPANS (from the repo's AST graph):"]
+    """Task, symbol headers, and the current text of each related file.
+
+    Full-file proposals have to return the whole file. A short snippet hides
+    the tail, and the model then deletes code it was never shown.
+    """
+    parts = [f"TASK: {task}\n", "RELATED SYMBOLS (from the repo's AST graph):"]
+    files: list[str] = []
     for sym in spans:
-        path = root / sym.file
-        try:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-            snippet = "\n".join(lines[max(0, sym.line - 1): sym.line + 14])
-        except OSError:
-            snippet = "(unreadable)"
         parts.append(
-            f"\n--- {sym.kind} {sym.name} in {sym.file}:{sym.line} "
-            f"(calls: {', '.join(sym.calls) or 'none'}) ---\n{snippet}"
+            f"- {sym.kind} {sym.name} in {sym.file}:{sym.line}"
+            f" (calls: {', '.join(sym.calls) or 'none'})"
         )
+        if sym.file not in files:
+            files.append(sym.file)
+    parts.append(
+        "\nCURRENT FILES (return a complete replacement, or a diff against these bytes):"
+    )
+    for rel in files:
+        parts.append(f"\n--- {rel} ---\n{_file_for_prompt(root / rel)}")
     return "\n".join(parts)
 
 
@@ -224,7 +328,13 @@ def run_propose(root: Path, task: str, apply: bool = False,
         except providers.ProviderError as exc:
             attempts.append({"provider": name, "error": str(exc)})
     if proposal is None:
-        return {"ok": False, "error": "all providers failed",
+        # A single provider should say why it failed. "all providers failed"
+        # is only accurate for the cascade.
+        if len(attempts) == 1:
+            error = attempts[0]["error"]
+        else:
+            error = "all providers failed"
+        return {"ok": False, "error": error,
                 "provider_attempts": attempts, "mode": mode}
     # Snapshot usage now: the aux call later would overwrite LAST_USAGE.
     usage = dict(providers.LAST_USAGE)
@@ -295,11 +405,14 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
         return {"ok": False, "error": "model returned no files", **base}
     for entry in files:
         rel = entry.get("path", "") if isinstance(entry, dict) else ""
-        if not isinstance(rel, str) or not rel:
+        if not isinstance(rel, str) or _real_path_blocked(root, rel):
             continue
-        name = PureWindowsPath(rel).name.lower()
+        target = contained_path(root, rel)
+        if target is None:
+            continue
+        name = target.name.lower()
         if ((name in {"sitecustomize.py", "usercustomize.py", "conftest.py"}
-             or name.endswith(".pth")) and not (root / rel).is_file()):
+             or name.endswith(".pth")) and not target.is_file()):
             return {"ok": False,
                     "error": f"proposal adds protected file {rel!r}",
                     "provider": provider_used, "provider_attempts": attempts,
@@ -308,22 +421,14 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
     # Verify in a disposable copy, never the real repo.
     with tempfile.TemporaryDirectory(prefix="proofbraid-") as tmp:
         tmp_path = Path(tmp) / "repo"
-        shutil.copytree(root, tmp_path, ignore=shutil.ignore_patterns(".proofbraid"))
+        shutil.copytree(root, tmp_path, ignore=_copy_ignore)
         changed = []
         if diff:
             new_contents = {}
             for entry in files:
                 rel = entry.get("path", "") if isinstance(entry, dict) else ""
                 label = rel if isinstance(rel, str) and rel else "<unknown>"
-                path = Path(rel) if isinstance(rel, str) else Path()
-                windows_path = (PureWindowsPath(rel) if isinstance(rel, str)
-                                else PureWindowsPath())
-                if (not isinstance(entry, dict) or not isinstance(rel, str)
-                        or not rel or "\0" in rel or "\\" in rel
-                        or path.is_absolute()
-                        or windows_path.is_absolute() or windows_path.drive
-                        or ".." in path.parts or ".." in windows_path.parts
-                        or not path.parts):
+                if not isinstance(entry, dict) or _real_path_blocked(root, rel):
                     return {"ok": False,
                             "error": f"malformed diff for {label}: unsafe file path",
                             "provider": provider_used, "provider_attempts": attempts,
@@ -344,25 +449,46 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
                             "provider": provider_used, "provider_attempts": attempts,
                             "usage": usage, "mode": mode}
             for rel, content in new_contents.items():
-                target = tmp_path / rel
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(content.encode("utf-8"))
+                try:
+                    _write_inside(tmp_path, rel, content.encode("utf-8"))
+                except (OSError, ValueError) as exc:
+                    return {"ok": False,
+                            "error": f"malformed diff for {rel}: {exc}",
+                            "provider": provider_used, "provider_attempts": attempts,
+                            "usage": usage, "mode": mode}
                 changed.append(rel)
         else:
+            new_contents = {}
             for entry in files:
+                if not isinstance(entry, dict):
+                    return {"ok": False,
+                            "error": f"unsafe or empty file entry: {entry!r}",
+                            "provider": provider_used, "mode": mode}
                 rel = entry.get("path", "")
                 content = entry.get("content")
-                if not rel or content is None or ".." in Path(rel).parts:
-                    return {"ok": False, "error": f"unsafe or empty file entry: {rel!r}",
+                if not isinstance(content, str) or _real_path_blocked(root, rel):
+                    shown = rel if isinstance(rel, str) else entry
+                    return {"ok": False,
+                            "error": f"unsafe or empty file entry: {shown!r}",
                             "provider": provider_used, "mode": mode}
-                target = tmp_path / rel
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(content, encoding="utf-8")
+                if rel in new_contents:
+                    return {"ok": False,
+                            "error": f"duplicate file entry: {rel!r}",
+                            "provider": provider_used, "mode": mode}
+                new_contents[rel] = content
+            for rel, content in new_contents.items():
+                try:
+                    _write_inside(tmp_path, rel, content.encode("utf-8"))
+                except (OSError, ValueError) as exc:
+                    return {"ok": False,
+                            "error": f"unsafe or empty file entry: {rel!r} ({exc})",
+                            "provider": provider_used, "mode": mode}
                 changed.append(rel)
         if sandbox == "modal":
-            failures, via = sandbox_mod.verify_in_sandbox(tmp_path)
+            failures, via = sandbox_mod.verify_in_sandbox(
+                tmp_path, lint_paths=changed)
         elif sandbox == "local":
-            failures, via = verify.verify_repo(tmp_path), "local"
+            failures, via = verify.verify_repo(tmp_path, lint_paths=changed), "local"
         else:
             return {"ok": False, "error": f"unknown sandbox {sandbox!r}",
                     "provider": provider_used, "mode": mode, "_fatal": True}
@@ -372,17 +498,39 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
                     "verified_via": via, "provider_attempts": attempts,
                     "usage": usage, "mode": mode,
                     "_hashes": _hashes(tmp_path, changed)}
+        staged: list[tuple[Path, Path]] = []
+        if apply:
+            for rel in changed:
+                src = contained_path(tmp_path, rel)
+                dest = contained_path(root, rel)
+                if src is None or dest is None or not src.is_file():
+                    return {"ok": False, "verified": True, "applied": False,
+                            "error": f"refusing to write outside the repo: {rel}",
+                            "files": changed, "provider": provider_used,
+                            "provider_attempts": attempts, "usage": usage,
+                            "mode": mode}
+                staged.append((src, dest))
         hyp = store.record_hypothesis(
             root, task, changed, _hashes(tmp_path, changed), verified=True,
             attempts_used=attempt,
         )
         if apply:
-            for rel in changed:
-                dest = root / rel
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(tmp_path / rel, dest)
+            try:
+                staged_bytes = [(dest, src.read_bytes()) for src, dest in staged]
+                for dest, _data in staged_bytes:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                for dest, data in staged_bytes:
+                    dest.write_bytes(data)
+            except OSError as exc:
+                return {"ok": False, "verified": True, "applied": False,
+                        "error": f"could not apply change: {exc}",
+                        "files": changed, "hypothesis": hyp.id,
+                        "provider": provider_used, "provider_attempts": attempts,
+                        "usage": usage, "mode": mode}
             graph_mod.save_graph(graph_mod.index_repo(root))
-            _refresh_vectors(graph_mod.load_graph(root))
+            refreshed = graph_mod.load_graph(root)
+            if refreshed is not None:
+                _refresh_vectors(refreshed)
         return {"ok": True, "verified": True, "files": changed,
                 "hypothesis": hyp.id, "applied": apply,
                 "provider": provider_used, "verified_via": via,
