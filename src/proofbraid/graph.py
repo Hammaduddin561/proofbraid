@@ -17,6 +17,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -127,14 +128,40 @@ def _symbol_from_func(node: ast.FunctionDef, rel: str, kind: str) -> Symbol:
                   end_line=node.end_lineno or node.lineno)
 
 
+def iter_python_files(root: Path):
+    """Yield ``.py`` files under root.
+
+    Ignored directories are not descended. Symlinks are not followed, and
+    symlinked files are skipped, so a link cannot pull the rest of the
+    filesystem into the graph.
+    """
+    root = root.resolve()
+    if not root.is_dir():
+        return
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        kept = []
+        for name in dirnames:
+            path = Path(dirpath) / name
+            if name in IGNORE_DIRS or path.is_symlink():
+                continue
+            kept.append(name)
+        dirnames[:] = kept
+        for name in filenames:
+            if not name.endswith(".py"):
+                continue
+            path = Path(dirpath) / name
+            if path.is_symlink():
+                continue
+            yield path
+
+
 def index_repo(root: Path) -> Graph:
-    """Index every .py file under root, skipping VCS/venv/cache dirs."""
+    """Index every .py file under root, skipping VCS/venv/cache dirs and symlinks."""
     root = root.resolve()
     graph = Graph(root=str(root))
-    for path in sorted(root.rglob("*.py")):
-        if any(part in IGNORE_DIRS for part in path.relative_to(root).parts):
-            continue
-        rel = str(path.relative_to(root))
+    files = sorted(iter_python_files(root), key=lambda path: path.relative_to(root).as_posix())
+    for path in files:
+        rel = path.relative_to(root).as_posix()
         graph.files[rel] = _sha256(path)
         symbols, imports = _index_python_file(path, rel)
         graph.symbols.extend(symbols)
@@ -206,11 +233,22 @@ def retrieve_spans(graph: Graph, task: str, limit: int = 8) -> list[Symbol]:
 
 
 def stale_files(graph: Graph, root: Path) -> list[str]:
-    """Files whose content hash changed since indexing (stale context)."""
+    """Indexed files whose bytes changed, plus Python files not in the graph.
+
+    A new ``.py`` file is stale context too: the graph does not mention it
+    yet, so retrieval cannot see it. Ignored directories and symlinks are
+    not treated as new source files.
+    """
     root = root.resolve()
+    current = {
+        path.relative_to(root).as_posix(): path for path in iter_python_files(root)
+    }
     stale = []
     for rel, old_hash in graph.files.items():
-        path = root / rel
-        if not path.exists() or _sha256(path) != old_hash:
+        path = current.get(rel)
+        if path is None or _sha256(path) != old_hash:
+            stale.append(rel)
+    for rel in sorted(current):
+        if rel not in graph.files:
             stale.append(rel)
     return stale

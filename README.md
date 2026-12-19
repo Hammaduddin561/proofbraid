@@ -25,7 +25,7 @@ proofbraid graph <repo>                 print symbols and call edges
 proofbraid vectors <repo>               build local hybrid retrieval shards
 proofbraid propose <repo> "task" [--provider meta|baseten|custom] [--diff] [--retry N] [--apply]
 proofbraid verify <repo>                run the verification loop directly
-proofbraid hypotheses <repo>            list saved and evicted hypotheses
+proofbraid hypotheses <repo>            list recorded hypotheses
 proofbraid providers                    show provider roles and config state
 proofbraid daemon <repo> [--once]       reindex on file change
 proofbraid mcp                          run the MCP server on stdio
@@ -49,6 +49,18 @@ What `propose` does:
 5. On a pass it saves the hypothesis, evicts superseded ones, and applies
    the change only with `--apply`. On a failure it reports the reasons and
    leaves the real repo untouched.
+
+The prompt includes the current text of each related file, capped at
+24,000 characters, so a full-file rewrite can preserve bytes the model
+was not asked to change. Both modes reject paths that leave the repo:
+absolute paths, `..`, backslashes, symlinks, `.git`, and files the
+sandbox copy does not include (`.env`, virtualenvs, `node_modules`,
+caches). Writes do not follow symlinks. During `propose`, the linter
+runs only on the changed Python files, so lint debt elsewhere does not
+block a fix. `proofbraid verify` still checks the whole repo. A new
+Python file marks the graph stale, and the daemon rebuilds vector
+shards when it re-indexes. Superseded hypotheses are removed; `hypotheses`
+lists what is still recorded.
 
 `--retry N` allows up to N total attempts (default 1, capped at 5). When
 an attempt fails verification, the task, the failed proposal and the
@@ -165,8 +177,9 @@ message per line) that exposes five tools:
 - `index_repository(repo_path)`: index a repo, report files and symbols
 - `get_graph(repo_path)`: symbols and call edges, first 200 symbols
 - `verify_repo(repo_path)`: run verification, report pass or fail
-- `propose_change(repo_path, task, provider, apply)`: the propose flow,
-  dry run by default, apply only after a verified pass
+- `propose_change(repo_path, task, provider, apply, diff, retry)`: the
+  propose flow, dry run by default, apply only after a verified pass.
+  `diff` and `retry` match the CLI flags and default to off and 1.
 - `list_hypotheses(repo_path)`: the recorded hypotheses
 
 Point an agent at it by using `proofbraid mcp` as the stdio command, for
@@ -209,5 +222,8 @@ the repo. They are not configured or tested live. Verification runs locally, and
 - `--provider custom` and `proofbraid mcp` are covered by mocked tests only and have not been run live against a model or an agent.
 - Indexed files carry provenance: a SHA-256 content hash, plus git HEAD
   and the last commit per file when the repo is a git repo.
-- The daemon polls file modification times, which is simple and portable.
+- The daemon polls content hashes, which is simple and portable.
+  It notices new Python files as well as edits and deletions.
+- Symlinked files and directories are not indexed or edited.
+- `propose` lints the files it would change. `verify` lints the repo.
 

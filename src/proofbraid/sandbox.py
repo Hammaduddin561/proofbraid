@@ -37,9 +37,10 @@ from pathlib import Path
 from . import verify as verify_mod
 
 
-def _local(repo_copy: Path, reason: str = "") -> tuple[list[str], str]:
+def _local(repo_copy: Path, reason: str = "",
+           lint_paths: list[str] | None = None) -> tuple[list[str], str]:
     via = "local" if not reason else f"local-fallback ({reason})"
-    return verify_mod.verify_repo(repo_copy), via
+    return verify_mod.verify_repo(repo_copy, lint_paths=lint_paths), via
 
 
 def _modal_run(repo_copy: Path) -> tuple[list[str], str]:
@@ -82,21 +83,24 @@ def _modal_run(repo_copy: Path) -> tuple[list[str], str]:
         sandbox.terminate()
 
 
-def verify_in_sandbox(repo_copy: Path) -> tuple[list[str], str]:
+def verify_in_sandbox(repo_copy: Path,
+                      lint_paths: list[str] | None = None) -> tuple[list[str], str]:
     """Verify a repo copy, preferring a Modal sandbox when configured.
 
     Returns (failures, via). Never raises for missing configuration —
     missing config is a fallback with a reason, not a crash.
+    ``lint_paths`` applies to local verification only. The Modal path runs
+    its own compile and pytest commands.
     """
     if os.environ.get("MODAL_SANDBOX", "") != "1":
-        return _local(repo_copy)
+        return _local(repo_copy, lint_paths=lint_paths)
     try:
         import modal  # noqa: F401
     except ImportError:
-        return _local(repo_copy, "modal package not installed")
+        return _local(repo_copy, "modal package not installed", lint_paths)
     if not (os.environ.get("MODAL_TOKEN_ID") and os.environ.get("MODAL_TOKEN_SECRET")):
-        return _local(repo_copy, "Modal tokens not set")
+        return _local(repo_copy, "Modal tokens not set", lint_paths)
     try:
         return _modal_run(repo_copy)
     except Exception as exc:  # API drift, auth failure, sandbox error
-        return _local(repo_copy, f"Modal run failed ({exc}); fell back")
+        return _local(repo_copy, f"Modal run failed ({exc}); fell back", lint_paths)

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import urllib.error
 import urllib.request
 
@@ -106,6 +107,44 @@ def _config(provider: str) -> tuple[str, str, str]:
     return spec["base_url"], key, model
 
 
+_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+
+
+def parse_json_object(content: str) -> dict:
+    """Parse a JSON object from a model reply.
+
+    Accepts raw JSON, a fenced ```json block, or one JSON object surrounded
+    by prose. Local OpenAI-compatible servers often ignore response_format
+    and wrap the object in a fence.
+    """
+    if not isinstance(content, str):
+        raise json.JSONDecodeError("content is not text", "", 0)
+    text = content.strip()
+    candidates: list[str] = []
+    fence = _FENCE_RE.search(text)
+    if fence:
+        candidates.append(fence.group(1).strip())
+    candidates.append(text)
+    start, end = text.find("{"), text.rfind("}")
+    if 0 <= start < end:
+        candidates.append(text[start:end + 1])
+    last_error: json.JSONDecodeError | None = None
+    seen: set[str] = set()
+    for cand in candidates:
+        if not cand or cand in seen:
+            continue
+        seen.add(cand)
+        try:
+            parsed = json.loads(cand)
+        except json.JSONDecodeError as exc:
+            last_error = exc
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+        last_error = json.JSONDecodeError("JSON value is not an object", cand, 0)
+    raise last_error or json.JSONDecodeError("no JSON object found", text, 0)
+
+
 def chat_json(provider: str, system_prompt: str, user_prompt: str,
                timeout: int = 120) -> dict:
     """Ask a provider for a JSON object. Returns the parsed object.
@@ -151,7 +190,7 @@ def chat_json(provider: str, system_prompt: str, user_prompt: str,
         LAST_USAGE.update(usage)
     try:
         content = body["choices"][0]["message"]["content"]
-        return json.loads(content)
+        return parse_json_object(content)
     except (KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
         raise ProviderError(
             f"{provider}: unexpected response shape: {str(body)[:500]}"
