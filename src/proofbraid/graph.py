@@ -216,23 +216,172 @@ def lexical_ranked(graph: Graph, task: str) -> list[Symbol]:
     return [sym for _, sym in scored]
 
 
+def _symbol_key(sym: Symbol) -> str:
+    return f"{sym.file}::{sym.kind}::{sym.name}::{sym.line}"
+
+
+def _task_words(task: str) -> set[str]:
+    words = {w.strip("()[]{}:,.`'\"").lower() for w in task.split()}
+    return {w for w in words if len(w) > 2}
+
+
+def expand_neighbors(graph: Graph, seeds: list[Symbol],
+                     limit: int = 12) -> list[Symbol]:
+    """Keep seeds, then append direct callees and callers up to ``limit``."""
+    picked = list(seeds)
+    seen = {_symbol_key(s) for s in picked}
+    seed_names = {s.name for s in seeds}
+    # Callees named by a seed.
+    for sym in graph.symbols:
+        if _symbol_key(sym) in seen:
+            continue
+        if any(sym.name in p.calls for p in seeds):
+            picked.append(sym)
+            seen.add(_symbol_key(sym))
+            if len(picked) >= limit:
+                return picked[:limit]
+    # Callers that name a seed.
+    for sym in graph.symbols:
+        if _symbol_key(sym) in seen:
+            continue
+        if any(name in sym.calls for name in seed_names):
+            picked.append(sym)
+            seen.add(_symbol_key(sym))
+            if len(picked) >= limit:
+                return picked[:limit]
+    return picked[:limit]
+
+
+def importance_rank(graph: Graph, symbols: list[Symbol], task: str,
+                    iterations: int = 20, damping: float = 0.85) -> list[Symbol]:
+    """Reorder symbols by personalized importance on the call graph.
+
+    Aider-style: restart mass on task-mentioned names, edges from caller to
+    callee. Pure stdlib power iteration — no NetworkX.
+    """
+    if len(symbols) <= 1:
+        return list(symbols)
+    keys = [_symbol_key(s) for s in symbols]
+    index = {key: i for i, key in enumerate(keys)}
+    by_name: dict[str, list[int]] = {}
+    for i, sym in enumerate(symbols):
+        by_name.setdefault(sym.name, []).append(i)
+    n = len(symbols)
+    # Out-edges: caller -> callee indices that are also in the candidate set.
+    outs: list[list[int]] = [[] for _ in range(n)]
+    for i, sym in enumerate(symbols):
+        for callee in sym.calls:
+            for j in by_name.get(callee, []):
+                if j != i:
+                    outs[i].append(j)
+    words = _task_words(task)
+    personal = [0.0] * n
+    for i, sym in enumerate(symbols):
+        name = sym.name.lower()
+        score = 0.0
+        for w in words:
+            if w in name or name in w:
+                score += 1.0
+        personal[i] = score
+    total = sum(personal)
+    if total <= 0:
+        personal = [1.0 / n] * n
+    else:
+        personal = [p / total for p in personal]
+    rank = list(personal)
+    for _ in range(iterations):
+        nxt = [(1.0 - damping) * p for p in personal]
+        for i, targets in enumerate(outs):
+            if not targets:
+                # Dangling mass redistributes via personalization.
+                for j, p in enumerate(personal):
+                    nxt[j] += damping * rank[i] * p
+                continue
+            share = damping * rank[i] / len(targets)
+            for j in targets:
+                nxt[j] += share
+        rank = nxt
+    ordered = sorted(range(n), key=lambda i: (-rank[i], keys[i]))
+    return [symbols[i] for i in ordered]
+
+
 def retrieve_spans(graph: Graph, task: str, limit: int = 8) -> list[Symbol]:
     """Retrieve symbols structurally related to the task.
 
-    Lexical match on the task words against symbol names, boosted when the
-    symbol's file is imported by (or imports) another matched file. This is
+    Lexical match on the task words against symbol names, then direct
+    callers/callees, then importance ranking under the budget. This is
     deliberately structural: a symbol mentioned in the task plus its
-    callers/callees, not a similarity ranking over the whole repo.
+    neighbors, not a similarity ranking over the whole repo.
     """
-    picked = lexical_ranked(graph, task)[:limit]
-    # Add direct callees of picked symbols: the interfaces a change touches.
-    picked_names = {s.name for s in picked}
-    for sym in graph.symbols:
-        if sym.name in picked_names:
-            continue
-        if any(sym.name in p.calls for p in picked):
-            picked.append(sym)
-    return picked[: limit + 4]
+    seeds = lexical_ranked(graph, task)[:limit]
+    picked = expand_neighbors(graph, seeds, limit=limit + 4)
+    return importance_rank(graph, picked, task)
+
+
+def explain_retrieval(graph: Graph, task: str, spans: list[Symbol], *,
+                      mode: str, seed_limit: int = 8) -> dict:
+    """Compact retrieval report for measurement (lexical vs hybrid, neighbors).
+
+    Mode is who produced the seeds (``lexical`` or ``hybrid``). Neighbors are
+    symbols that were not in the lexical/hybrid seed cut but were pulled in
+    by the call graph.
+    """
+    lex = lexical_ranked(graph, task)
+    seed_keys = {_symbol_key(s) for s in lex[:seed_limit]}
+    seeds = []
+    neighbors = []
+    for sym in spans:
+        entry = {
+            "name": sym.name,
+            "kind": sym.kind,
+            "file": sym.file,
+            "line": sym.line,
+            "calls": list(sym.calls),
+        }
+        if _symbol_key(sym) in seed_keys or any(
+                sym.name == s.name and sym.file == s.file for s in lex[:seed_limit]):
+            seeds.append(entry)
+        else:
+            neighbors.append(entry)
+    # If hybrid reordered seeds, still label the first seed_limit as seeds
+    # when the lexical set is empty (fallback to first N spans).
+    if not seeds and spans:
+        seeds = [{
+            "name": s.name, "kind": s.kind, "file": s.file,
+            "line": s.line, "calls": list(s.calls),
+        } for s in spans[:seed_limit]]
+        neighbors = [{
+            "name": s.name, "kind": s.kind, "file": s.file,
+            "line": s.line, "calls": list(s.calls),
+        } for s in spans[seed_limit:]]
+    return {
+        "mode": mode,
+        "task": task,
+        "seed_count": len(seeds),
+        "neighbor_count": len(neighbors),
+        "total": len(spans),
+        "seeds": seeds,
+        "neighbors": neighbors,
+    }
+
+
+SIGNATURE_CHAR_CAP = 160
+
+
+def signature_line(root: Path, sym: Symbol) -> str:
+    """First source line of a symbol, for the compact prompt map."""
+    path = Path(root) / sym.file
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return f"{sym.kind} {sym.name}"
+    if 1 <= sym.line <= len(lines):
+        text = lines[sym.line - 1].strip() or f"{sym.kind} {sym.name}"
+    else:
+        text = f"{sym.kind} {sym.name}"
+    if len(text) <= SIGNATURE_CHAR_CAP:
+        return text
+    return text[:SIGNATURE_CHAR_CAP] + "..."
 
 
 def stale_files(graph: Graph, root: Path) -> list[str]:

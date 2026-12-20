@@ -23,9 +23,11 @@ a verified pass and an explicit `--apply` flag.
 proofbraid index <repo>                 parse repo -> .proofbraid/graph.json
 proofbraid graph <repo>                 print symbols and call edges
 proofbraid vectors <repo>               build local hybrid retrieval shards
-proofbraid propose <repo> "task" [--provider meta|baseten|custom] [--diff] [--retry N] [--apply]
+proofbraid retrieve <repo> "task"       show retrieval seeds/neighbors (JSON)
+proofbraid propose <repo> "task" [--provider meta|baseten|custom] [--full] [--retry N] [--apply]
 proofbraid verify <repo>                run the verification loop directly
 proofbraid hypotheses <repo>            list recorded hypotheses
+proofbraid evictions <repo>             list superseded verified hypotheses
 proofbraid providers                    show provider roles and config state
 proofbraid daemon <repo> [--once]       reindex on file change
 proofbraid mcp                          run the MCP server on stdio
@@ -34,11 +36,14 @@ proofbraid mcp                          run the MCP server on stdio
 What `propose` does:
 
 1. It retrieves spans by fusing lexical matches with local vector
-   similarity (RRF, k=60). Lexical retrieval is the proven fallback when
-   no vectors exist.
+   similarity (RRF, k=60), expands callers/callees, then ranks them by
+   personalized importance on the call graph. Lexical retrieval is the
+   proven fallback when no vectors exist. The propose report includes a
+   `retrieval` object; `proofbraid retrieve` prints the same shape without
+   calling a model.
 2. It asks the chosen provider for a proposal. By default the model
-   returns full new file contents as JSON. With `--diff` it returns one
-   unified diff per file instead.
+   returns one unified diff per file. With `--full` it returns full new
+   file contents as JSON instead.
 3. It writes the proposal into a disposable temp copy of the repo. In diff
    mode every diff is parsed strictly and applied in memory first. A
    malformed diff (bad header, bad hunk header, wrong line counts, context
@@ -54,32 +59,34 @@ What `propose` does:
    attempt when it does not resolve to a builtin, a symbol in the graph, or
    a name defined in the proposal.
 5. On a pass it saves the hypothesis, including the unified diff and which
-   oracle ran, evicts superseded ones, and applies the change only with
+   oracle ran, appends superseded verified rows to
+   `.proofbraid/evictions.json`, and applies the change only with
    `--apply`. On a failure it reports the reasons and leaves the real repo
    untouched.
 
-The prompt includes the current text of each related file, capped at
-24,000 characters, so a full-file rewrite can preserve bytes the model
-was not asked to change. Both modes reject paths that leave the repo:
-absolute paths, `..`, backslashes, symlinks, `.git`, and files the
-sandbox copy does not include (`.env`, virtualenvs, `node_modules`,
-caches). Writes do not follow symlinks. During `propose`, the linter
-runs only on the changed Python files, so lint debt elsewhere does not
-block a fix. `proofbraid verify` still checks the whole repo. A new
-Python file marks the graph stale, and the daemon rebuilds vector
-shards when it re-indexes. Superseded hypotheses are removed; `hypotheses`
-lists what is still recorded.
+The prompt starts with a compact signature map of the ranked symbols,
+then the current text of each related file, capped at 24,000 characters,
+so a full-file rewrite can preserve bytes the model was not asked to
+change. Both modes reject paths that leave the repo: absolute paths,
+`..`, backslashes, symlinks, `.git`, and files the sandbox copy does not
+include (`.env`, virtualenvs, `node_modules`, caches). Writes do not
+follow symlinks. During `propose`, the linter runs only on the changed
+Python files, so lint debt elsewhere does not block a fix.
+`proofbraid verify` still checks the whole repo. A new Python file marks
+the graph stale, and the daemon rebuilds vector shards when it
+re-indexes. Live hypotheses are listed by `hypotheses`; superseded ones
+are listed by `evictions`.
 
 `--retry N` allows up to N total attempts (default 1, capped at 5). When
 an attempt fails verification, the same provider is asked again. The
 follow-up includes the original prompt, the symbol named by the failure
 plus its callers and callees, and the verifier output (cut to 4000
 characters). It does not resend the rejected file body. The reply stays
-in the same format (full files, or diffs with `--diff`). Every attempt
-is checked in its own fresh temp copy, and `--apply` only fires after a
-verified pass. The result JSON adds `oracle`, `attempts_used`, and a per
-attempt `attempts` list. Retries are bounded; there is no promise that
-the model converges on a fix.
+in the same format (diffs by default, or full files with `--full`). Every
+attempt is checked in its own fresh temp copy, and `--apply` only fires
+after a verified pass. The result JSON adds `oracle`, `retrieval`,
+`attempts_used`, and a per attempt `attempts` list. Retries are bounded;
+there is no promise that the model converges on a fix.
 
 ```bash
 proofbraid propose examples/sample_repo "fix the off by one in add()" --retry 3
@@ -95,9 +102,10 @@ python3 -m venv .venv
 .venv/bin/pip install -e .
 .venv/bin/proofbraid index examples/sample_repo
 .venv/bin/proofbraid graph examples/sample_repo
+.venv/bin/proofbraid retrieve examples/sample_repo "fix the off by one in add()"
 .venv/bin/proofbraid verify examples/sample_repo
 .venv/bin/proofbraid propose examples/sample_repo "fix the off by one in add()"
-.venv/bin/proofbraid propose examples/sample_repo "fix the off by one in add()" --diff
+.venv/bin/proofbraid propose examples/sample_repo "fix the off by one in add()" --full
 python -m unittest discover -s tests
 ```
 
@@ -139,7 +147,7 @@ It is the open weights second proposer, used with `--provider baseten`.
 - Model: exactly `meta-models/muse-spark-open-1026`
 - Proven live: `propose --provider baseten` on the sample repo returned
   `ok: true` and `verified: true` and recorded a hypothesis, as a dry run,
-  in both full mode and `--diff` mode.
+  in both diff mode and `--full` mode.
 
 ```bash
 export BASETEN_API_KEY="..." BASETEN_MODEL="meta-models/muse-spark-open-1026"
@@ -186,9 +194,10 @@ message per line) that exposes five tools:
 - `index_repository(repo_path)`: index a repo, report files and symbols
 - `get_graph(repo_path)`: symbols and call edges, first 200 symbols
 - `verify_repo(repo_path)`: run verification, report pass or fail
-- `propose_change(repo_path, task, provider, apply, diff, retry)`: the
-  propose flow, dry run by default, apply only after a verified pass.
-  `diff` and `retry` match the CLI flags and default to off and 1.
+- `propose_change(repo_path, task, provider, apply, diff, full, retry)`:
+  the propose flow, dry run by default, apply only after a verified pass.
+  Diff mode is the default; set `full: true` or `diff: false` for full
+  files. `retry` matches the CLI (default 1).
 - `list_hypotheses(repo_path)`: the recorded hypotheses
 
 Point an agent at it by using `proofbraid mcp` as the stdio command, for
@@ -219,13 +228,14 @@ the repo. They are not configured or tested live. Verification runs locally, and
 
 - The indexer covers Python only, using the standard library `ast`
   module. There is no tree-sitter and no JS or TS support.
-- `propose` returns full file contents by default. Diff mode (`--diff`) is
-  new and optional, and it parses strictly: exact context only, with no
-  fuzzy matching.
+- `propose` returns unified diffs by default. `--full` requests complete
+  file contents. Diffs parse strictly: exact context only, with no fuzzy
+  matching.
 - Vectors are hashed TF-IDF (standard library, 256 dimensions), not
   neural embeddings.
-- Hybrid retrieval is experimental and unmeasured. Lexical retrieval is
-  the proven path.
+- Hybrid retrieval is experimental. Use `proofbraid retrieve` to measure
+  lexical vs hybrid seeds before trusting the fused path. Lexical
+  retrieval is the proven fallback.
 - Verification runs locally. There is no live sandbox.
 - Two proposers are supported: Meta Model API (primary) and Baseten hosted Muse Spark Open (second).
 - `--provider custom` and `proofbraid mcp` are covered by mocked tests only and have not been run live against a model or an agent.
@@ -239,4 +249,3 @@ the repo. They are not configured or tested live. Verification runs locally, and
   added or edited. Pre-existing tests are quarantined from that edit and
   run first. Test-only edits can land when they pass against the current
   code. New bare calls and imports in production files must resolve.
-

@@ -4,9 +4,11 @@ Usage:
     python3 -m proofbraid index <repo>
     python3 -m proofbraid graph <repo>
     python3 -m proofbraid verify <repo>
-    python3 -m proofbraid propose <repo> "task description" [--diff] [--retry N] [--apply]
+    python3 -m proofbraid propose <repo> "task description" [--full] [--retry N] [--apply]
+    python3 -m proofbraid retrieve <repo> "task description"
     python3 -m proofbraid daemon <repo> [--interval SECONDS] [--once]
     python3 -m proofbraid hypotheses <repo>
+    python3 -m proofbraid evictions <repo>
     python3 -m proofbraid mcp
 """
 
@@ -65,13 +67,22 @@ def _cmd_verify(args) -> int:
 
 
 def _cmd_propose(args) -> int:
+    # Diff is the default. --full opts out; --diff remains for older scripts.
+    diff = not getattr(args, "full", False)
     report = propose_mod.run_propose(
         Path(args.repo), args.task, apply=args.apply,
-        provider=args.provider, sandbox=args.sandbox, diff=args.diff,
+        provider=args.provider, sandbox=args.sandbox, diff=diff,
         retry=args.retry,
     )
     print(json.dumps(report, indent=2))
     return 0 if report.get("ok") else 1
+
+
+def _cmd_retrieve(args) -> int:
+    _graph, _spans, report = propose_mod.retrieve_for_task(
+        Path(args.repo), args.task)
+    print(json.dumps(report, indent=2))
+    return 0
 
 
 def _cmd_daemon(args) -> int:
@@ -84,6 +95,16 @@ def _cmd_hypotheses(args) -> int:
         status = "verified" if hyp.verified else "FAILED"
         oracle = f" oracle={hyp.oracle}" if hyp.oracle else ""
         print(f"{hyp.id} [{status}] {hyp.task} :: {', '.join(hyp.files)}{oracle}")
+    return 0
+
+
+def _cmd_evictions(args) -> int:
+    for entry in store.load_evictions(Path(args.repo)):
+        hyp_id = entry.get("id", "?")
+        task = entry.get("task", "")
+        files = ", ".join(entry.get("files") or [])
+        by = entry.get("superseded_by", "?")
+        print(f"{hyp_id} [evicted by {by}] {task} :: {files}")
     return 0
 
 
@@ -137,7 +158,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("repo")
     p.add_argument("task")
     p.add_argument("--diff", action="store_true",
-                   help="request and apply strict unified diffs")
+                   help="request strict unified diffs (default; kept for "
+                        "older scripts)")
+    p.add_argument("--full", action="store_true",
+                   help="request full file contents instead of unified diffs")
     p.add_argument("--retry", type=int, default=1, metavar="N",
                    help="total attempts (default 1, max 5); each failed "
                         "verification is fed back to the same provider")
@@ -153,6 +177,13 @@ def build_parser() -> argparse.ArgumentParser:
                         "falling back to local when unconfigured")
     p.set_defaults(func=_cmd_propose)
 
+    p = sub.add_parser("retrieve",
+                       help="show which symbols a task would retrieve "
+                            "(lexical or hybrid), for measurement")
+    p.add_argument("repo")
+    p.add_argument("task")
+    p.set_defaults(func=_cmd_retrieve)
+
     p = sub.add_parser("daemon")
     p.add_argument("repo")
     p.add_argument("--interval", type=float, default=2.0)
@@ -162,6 +193,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("hypotheses")
     p.add_argument("repo")
     p.set_defaults(func=_cmd_hypotheses)
+
+    p = sub.add_parser("evictions",
+                       help="list verified hypotheses superseded by a newer pass")
+    p.add_argument("repo")
+    p.set_defaults(func=_cmd_evictions)
 
     p = sub.add_parser("providers",
                        help="show each partner provider's role and config status")

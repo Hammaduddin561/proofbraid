@@ -94,6 +94,7 @@ class OracleCase(unittest.TestCase):
         (self.repo / "calc.py").write_text(self.calc.replace(BUG, "return a + b"))
 
     def _run(self, proposal, **kwargs):
+        kwargs.setdefault("diff", False)
         with mock.patch.object(propose_mod.providers, "chat_json",
                                return_value=proposal), \
                 mock.patch.object(propose_mod.aux_mod, "summarize_hypothesis",

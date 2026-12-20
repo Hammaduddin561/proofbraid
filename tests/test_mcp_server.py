@@ -65,6 +65,16 @@ class TestMcpServer(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs["diff"], True)
         self.assertEqual(run.call_args.kwargs["retry"], 3)
 
+    def test_propose_change_defaults_to_diff_and_full_opts_out(self):
+        with mock.patch.object(propose_mod, "run_propose",
+                               return_value={"ok": True}) as run:
+            _rpc(_call("propose_change", {
+                "repo_path": str(SAMPLE), "task": "fix add"}))
+            self.assertEqual(run.call_args.kwargs["diff"], True)
+            _rpc(_call("propose_change", {
+                "repo_path": str(SAMPLE), "task": "fix add", "full": True}))
+            self.assertEqual(run.call_args.kwargs["diff"], False)
+
     def test_propose_change_runs_propose_flow(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
@@ -81,7 +91,7 @@ class TestMcpServer(unittest.TestCase):
                                       "summarize_hypothesis", return_value=None):
                 [resp] = _rpc(_call("propose_change", {
                     "repo_path": str(repo), "task": "fix add",
-                    "provider": "baseten"}))
+                    "provider": "baseten", "full": True}))
                 [hyps] = _rpc(_call("list_hypotheses", {"repo_path": str(repo)}))
             payload = json.loads(resp["result"]["content"][0]["text"])
             self.assertFalse(resp["result"]["isError"])

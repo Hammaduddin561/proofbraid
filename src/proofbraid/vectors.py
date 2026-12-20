@@ -198,7 +198,15 @@ def load_vectors(graph: graph_mod.Graph, root: Path) -> tuple[dict | None, dict]
 
 def retrieve_hybrid(graph: graph_mod.Graph, task: str, root: Path,
                     limit: int = 8) -> list[graph_mod.Symbol]:
-    """RRF-fused lexical + vector retrieval, lexical fallback when needed.
+    """RRF-fused lexical + vector retrieval, lexical fallback when needed."""
+    spans, _ = retrieve_hybrid_report(graph, task, root, limit)
+    return spans
+
+
+def retrieve_hybrid_report(
+        graph: graph_mod.Graph, task: str, root: Path,
+        limit: int = 8) -> tuple[list[graph_mod.Symbol], dict]:
+    """Same as ``retrieve_hybrid``, plus a measurement report.
 
     Falls back to plain lexical retrieval when no vector index exists.
     Symbols from stale files keep their lexical scores but get no vector
@@ -207,7 +215,9 @@ def retrieve_hybrid(graph: graph_mod.Graph, task: str, root: Path,
     lex = graph_mod.lexical_ranked(graph, task)
     meta, vecs = load_vectors(graph, root)
     if not meta or not vecs:
-        return graph_mod.retrieve_spans(graph, task, limit)
+        spans = graph_mod.retrieve_spans(graph, task, limit)
+        return spans, graph_mod.explain_retrieval(
+            graph, task, spans, mode="lexical", seed_limit=limit)
     idf = meta.get("idf", {})
     task_vec = embed(tokenize(task), idf)
     stale = set(graph_mod.stale_files(graph, root))
@@ -233,12 +243,22 @@ def retrieve_hybrid(graph: graph_mod.Graph, task: str, root: Path,
         key=lambda item: -item[0],
     )
     by_key = {_key(s): s for s in graph.symbols}
-    picked = [by_key[key] for _, key in fused[:limit]]
-    # Graph neighbours only after direct results.
-    picked_names = {s.name for s in picked}
-    for sym in graph.symbols:
-        if sym.name in picked_names:
-            continue
-        if any(sym.name in p.calls for p in picked):
-            picked.append(sym)
-    return picked[: limit + 4]
+    seeds = [by_key[key] for _, key in fused[:limit] if key in by_key]
+    picked = graph_mod.expand_neighbors(graph, seeds, limit=limit + 4)
+    spans = graph_mod.importance_rank(graph, picked, task)
+    report = graph_mod.explain_retrieval(
+        graph, task, spans, mode="hybrid", seed_limit=limit)
+    # Prefer the hybrid seed set in the report when it differs from lexical.
+    report["seeds"] = [{
+        "name": s.name, "kind": s.kind, "file": s.file,
+        "line": s.line, "calls": list(s.calls),
+    } for s in seeds]
+    seed_keys = {graph_mod._symbol_key(s) for s in seeds}
+    report["neighbors"] = [{
+        "name": s.name, "kind": s.kind, "file": s.file,
+        "line": s.line, "calls": list(s.calls),
+    } for s in spans if graph_mod._symbol_key(s) not in seed_keys]
+    report["seed_count"] = len(report["seeds"])
+    report["neighbor_count"] = len(report["neighbors"])
+    report["total"] = len(spans)
+    return spans, report

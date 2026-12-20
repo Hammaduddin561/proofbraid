@@ -54,14 +54,21 @@ def _verify_repo(args: dict) -> dict:
 
 def _propose_change(args: dict) -> dict:
     # run_propose only applies after a verified pass, exactly like the CLI.
+    # Diff mode is the default; full=true or diff=false opts out.
     try:
         retry = int(args.get("retry", 1))
     except (TypeError, ValueError) as exc:
         raise ValueError("retry must be an integer") from exc
+    if args.get("full") is True:
+        diff = False
+    elif "diff" in args:
+        diff = args.get("diff") is True
+    else:
+        diff = True
     return propose_mod.run_propose(
         _repo(args), args["task"], apply=args.get("apply") is True,
         provider=args.get("provider") or "meta",
-        diff=args.get("diff") is True,
+        diff=diff,
         retry=retry,
     )
 
@@ -110,7 +117,9 @@ TOOLS = {
                    "description": "write to the real repo after a verified "
                                   "pass (default false)"},
             diff={"type": "boolean", "required": False,
-                  "description": "request strict unified diffs (default false)"},
+                  "description": "request strict unified diffs (default true)"},
+            full={"type": "boolean", "required": False,
+                  "description": "request full file contents instead of diffs"},
             retry={"type": "integer", "required": False,
                    "description": "total attempts, 1 to 5 (default 1)"},
         ),
