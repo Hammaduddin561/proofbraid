@@ -8,7 +8,8 @@ The rule that makes this a *memory* instead of a log:
 - When a hypothesis for a task verifies, every older hypothesis touching
   the same files is evicted (superseded). Stale, contradicted context is
   removed before it can be retrieved again — this is the eviction step
-  from the hackathon proposal.
+  from the hackathon proposal. Evicted rows are appended to
+  ``.proofbraid/evictions.json`` so the audit trail survives.
 - Failed hypotheses are kept (marked failed) so the agent does not retry
   the exact same change blindly, but they are never retrieved as context.
 
@@ -42,6 +43,10 @@ def hypotheses_path(root: Path) -> Path:
     return root.resolve() / ".proofbraid" / "hypotheses.json"
 
 
+def evictions_path(root: Path) -> Path:
+    return root.resolve() / ".proofbraid" / "evictions.json"
+
+
 def load_hypotheses(root: Path) -> list[Hypothesis]:
     path = hypotheses_path(root)
     if not path.exists():
@@ -61,6 +66,27 @@ def save_hypotheses(root: Path, hypotheses: list[Hypothesis]) -> None:
     )
 
 
+def load_evictions(root: Path) -> list[dict]:
+    path = evictions_path(root)
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    return data if isinstance(data, list) else []
+
+
+def append_evictions(root: Path, entries: list[dict]) -> None:
+    if not entries:
+        return
+    path = evictions_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing = load_evictions(root)
+    existing.extend(entries)
+    path.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+
+
 def record_hypothesis(
     root: Path,
     task: str,
@@ -74,13 +100,6 @@ def record_hypothesis(
 ) -> Hypothesis:
     """Save a hypothesis; on verified success, evict superseded ones."""
     hypotheses = load_hypotheses(root)
-    if verified:
-        touched = set(files)
-        hypotheses = [
-            h
-            for h in hypotheses
-            if not (set(h.files) & touched and h.verified)
-        ]
     hyp = Hypothesis(
         id=uuid.uuid4().hex[:8],
         task=task,
@@ -92,6 +111,20 @@ def record_hypothesis(
         diff=diff,
         oracle=oracle,
     )
+    if verified:
+        touched = set(files)
+        kept: list[Hypothesis] = []
+        evicted: list[dict] = []
+        for old in hypotheses:
+            if set(old.files) & touched and old.verified:
+                entry = asdict(old)
+                entry["superseded_by"] = hyp.id
+                entry["evicted_at"] = time.time()
+                evicted.append(entry)
+            else:
+                kept.append(old)
+        hypotheses = kept
+        append_evictions(root, evicted)
     hypotheses.append(hyp)
     save_hypotheses(root, hypotheses)
     return hyp

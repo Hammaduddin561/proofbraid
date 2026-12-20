@@ -146,18 +146,29 @@ class TestDiffMode(unittest.TestCase):
         writes.assert_not_called()
         self.assertEqual(store.load_hypotheses(repo), [])
 
-    def test_full_file_mode_remains_default_and_uses_original_prompt(self):
+    def test_diff_mode_is_default_and_full_opts_out(self):
         repo = self._copy_sample()
+        with _no_keys(), mock.patch.object(
+                propose_mod.providers, "chat_json",
+                return_value=self._proposal()) as chat:
+            report = propose_mod.run_propose(repo, "fix add")
+
+        self.assertTrue(report["ok"])
+        self.assertTrue(report["verified"])
+        self.assertEqual(report["mode"], "diff")
+        self.assertEqual(chat.call_args_list[0].args[:2],
+                         ("meta", propose_mod.DIFF_SYSTEM_PROMPT))
+        self.assertIn("retrieval", report)
+        self.assertIn(report["retrieval"]["mode"], ("lexical", "hybrid"))
+
         content = (repo / "calc.py").read_text().replace(
             "return a + b + 1  # BUG: off by one", "return a + b")
         with _no_keys(), mock.patch.object(
                 propose_mod.providers, "chat_json",
                 return_value={"files": [{"path": "calc.py", "content": content}]}) as chat:
-            report = propose_mod.run_propose(repo, "fix add")
-
-        self.assertTrue(report["ok"])
-        self.assertTrue(report["verified"])
-        self.assertEqual(report["mode"], "full")
+            full = propose_mod.run_propose(repo, "fix add", diff=False)
+        self.assertTrue(full["ok"])
+        self.assertEqual(full["mode"], "full")
         self.assertEqual(chat.call_args_list[0].args[:2],
                          ("meta", propose_mod.SYSTEM_PROMPT))
 
@@ -167,7 +178,7 @@ class TestDiffMode(unittest.TestCase):
                 propose_mod.providers, "chat_json",
                 return_value=self._proposal()) as chat:
             report = propose_mod.run_propose(
-                repo, "fix add", provider="baseten", diff=True)
+                repo, "fix add", provider="baseten")
 
         self.assertTrue(report["ok"])
         self.assertEqual(report["provider"], "baseten")
@@ -185,7 +196,7 @@ class TestDiffMode(unittest.TestCase):
         with _no_keys(), mock.patch.object(
                 propose_mod.providers, "chat_json", side_effect=respond) as chat:
             report = propose_mod.run_propose(
-                repo, "fix add", provider="all", diff=True)
+                repo, "fix add", provider="all")
 
         self.assertTrue(report["ok"])
         self.assertEqual(report["provider"], "baseten")
@@ -204,9 +215,13 @@ class TestDiffMode(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "deletion"):
             propose_mod.apply_unified_diff("value = 1\n", deletion)
 
-    def test_cli_accepts_diff_flag(self):
-        args = build_parser().parse_args(["propose", "repo", "fix add", "--diff"])
-        self.assertTrue(args.diff)
+    def test_cli_defaults_to_diff_and_accepts_full(self):
+        args = build_parser().parse_args(["propose", "repo", "fix add"])
+        self.assertFalse(args.full)
+        full = build_parser().parse_args(["propose", "repo", "fix add", "--full"])
+        self.assertTrue(full.full)
+        kept = build_parser().parse_args(["propose", "repo", "fix add", "--diff"])
+        self.assertTrue(kept.diff)
 
 
 if __name__ == "__main__":

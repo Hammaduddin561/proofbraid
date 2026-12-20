@@ -44,13 +44,18 @@ class TestStore(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            store.record_hypothesis(root, "t1", ["a.py"], {"a.py": "x"},
-                                    verified=True)
-            store.record_hypothesis(root, "t2", ["a.py"], {"a.py": "y"},
-                                    verified=True)
+            first = store.record_hypothesis(root, "t1", ["a.py"], {"a.py": "x"},
+                                            verified=True)
+            second = store.record_hypothesis(root, "t2", ["a.py"], {"a.py": "y"},
+                                             verified=True)
             hyps = store.load_hypotheses(root)
             self.assertEqual(len(hyps), 1)
             self.assertEqual(hyps[0].task, "t2")
+            self.assertEqual(hyps[0].id, second.id)
+            evicted = store.load_evictions(root)
+            self.assertEqual(len(evicted), 1)
+            self.assertEqual(evicted[0]["id"], first.id)
+            self.assertEqual(evicted[0]["superseded_by"], second.id)
 
 
 if __name__ == "__main__":

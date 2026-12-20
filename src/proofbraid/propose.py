@@ -265,18 +265,19 @@ def _hashes(root: Path, files: list[str]) -> dict[str, str]:
 
 
 def build_prompt(task: str, spans: list[graph_mod.Symbol], root: Path) -> str:
-    """Task, symbol headers, and the current text of each related file.
+    """Task, compact signature map, and the current text of each related file.
 
     Full-file proposals have to return the whole file. A short snippet hides
-    the tail, and the model then deletes code it was never shown.
+    the tail, and the model then deletes code it was never shown. The map
+    (Aider/CCE-style) puts signatures first so the model sees interfaces
+    before bodies.
     """
-    parts = [f"TASK: {task}\n", "RELATED SYMBOLS (from the repo's AST graph):"]
+    parts = [f"TASK: {task}\n", "REPO MAP (signatures, importance-ranked):"]
     files: list[str] = []
     for sym in spans:
-        parts.append(
-            f"- {sym.kind} {sym.name} in {sym.file}:{sym.line}"
-            f" (calls: {', '.join(sym.calls) or 'none'})"
-        )
+        sig = graph_mod.signature_line(root, sym)
+        calls = f"  calls: {', '.join(sym.calls)}" if sym.calls else ""
+        parts.append(f"- {sym.file}:{sym.line}  {sig}{calls}")
         if sym.file not in files:
             files.append(sym.file)
     parts.append(
@@ -287,27 +288,42 @@ def build_prompt(task: str, spans: list[graph_mod.Symbol], root: Path) -> str:
     return "\n".join(parts)
 
 
-def run_propose(root: Path, task: str, apply: bool = False,
-                provider: str = "meta", sandbox: str = "local",
-                diff: bool = False, retry: int = 1) -> dict:
-    """Run one propose cycle with up to `retry` attempts (clamped to 1..5).
-    Returns a report dict; never raises for proposal failures — failures
-    are reported, so the CLI can print them."""
-    retry = max(1, min(int(retry), MAX_RETRY))
+def retrieve_for_task(root: Path, task: str,
+                      graph: graph_mod.Graph | None = None) -> tuple[
+        graph_mod.Graph, list[graph_mod.Symbol], dict]:
+    """Index if needed, retrieve spans, and return a measurement report."""
     root = root.resolve()
-    graph = graph_mod.load_graph(root) or graph_mod.index_repo(root)
+    graph = graph or graph_mod.load_graph(root) or graph_mod.index_repo(root)
     stale = graph_mod.stale_files(graph, root)
     if stale:
         graph = graph_mod.index_repo(root)
         graph_mod.save_graph(graph)
         _refresh_vectors(graph)
     try:
-        spans = vectors_mod.retrieve_hybrid(graph, task, root)
+        spans, report = vectors_mod.retrieve_hybrid_report(graph, task, root)
     except Exception:
-        # Retrieval must never block the propose loop; lexical is proven.
         spans = graph_mod.retrieve_spans(graph, task)
-    # shortcut: first 12 symbols, upgrade to a smarter fallback for large repos.
+        report = graph_mod.explain_retrieval(
+            graph, task, spans, mode="lexical")
     spans = spans or graph.symbols[:12]
+    if spans and report.get("total", 0) == 0:
+        report = graph_mod.explain_retrieval(
+            graph, task, spans, mode=report.get("mode", "lexical"))
+    return graph, spans, report
+
+
+def run_propose(root: Path, task: str, apply: bool = False,
+                provider: str = "meta", sandbox: str = "local",
+                diff: bool = True, retry: int = 1) -> dict:
+    """Run one propose cycle with up to `retry` attempts (clamped to 1..5).
+
+    Diff mode is the default (Agentless/Aider). Pass ``diff=False`` for
+    full-file JSON. Returns a report dict; never raises for proposal
+    failures — failures are reported, so the CLI can print them.
+    """
+    retry = max(1, min(int(retry), MAX_RETRY))
+    root = root.resolve()
+    graph, spans, retrieval = retrieve_for_task(root, task)
     prompt = build_prompt(task, spans, root)
     mode = "diff" if diff else "full"
     system = DIFF_SYSTEM_PROMPT if diff else SYSTEM_PROMPT
@@ -319,7 +335,8 @@ def run_propose(root: Path, task: str, apply: bool = False,
     else:
         return {"ok": False,
                 "error": f"unknown provider {provider!r}",
-                "provider_attempts": [], "mode": mode}
+                "provider_attempts": [], "mode": mode,
+                "retrieval": retrieval}
     proposal = None
     attempts: list[dict] = []
     provider_used = None
@@ -338,11 +355,12 @@ def run_propose(root: Path, task: str, apply: bool = False,
         else:
             error = "all providers failed"
         return {"ok": False, "error": error,
-                "provider_attempts": attempts, "mode": mode}
+                "provider_attempts": attempts, "mode": mode,
+                "retrieval": retrieval}
     # Snapshot usage now: the aux call later would overwrite LAST_USAGE.
     usage = dict(providers.LAST_USAGE)
     base = {"provider": provider_used, "provider_attempts": attempts,
-            "mode": mode}
+            "mode": mode, "retrieval": retrieval}
     log: list[dict] = []
     files: list = []
     last_error = ""
@@ -385,6 +403,7 @@ def run_propose(root: Path, task: str, apply: bool = False,
         )
     if oracle_name:
         report["oracle"] = oracle_name
+    report.setdefault("retrieval", retrieval)
     report.update(attempts_used=len(log), attempts=log)
     return report
 

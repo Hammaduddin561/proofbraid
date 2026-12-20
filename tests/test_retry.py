@@ -38,6 +38,7 @@ class TestRetry(unittest.TestCase):
                            "content": self.source.replace(BUG, replacement)}]}
 
     def _run(self, responses, **kwargs):
+        kwargs.setdefault("diff", False)
         with mock.patch.object(propose_mod.providers, "chat_json",
                                side_effect=responses) as chat, \
                 mock.patch.object(propose_mod.aux_mod, "summarize_hypothesis",
@@ -141,14 +142,18 @@ class TestRetry(unittest.TestCase):
         self.assertTrue(report["ok"], report)
 
     def test_given_no_retrieval_matches_when_proposing_then_prompt_includes_code(self):
-        with mock.patch.object(propose_mod.vectors_mod, "retrieve_hybrid",
-                               return_value=[]), \
+        empty = ([], {"mode": "lexical", "task": "x", "seed_count": 0,
+                      "neighbor_count": 0, "total": 0, "seeds": [],
+                      "neighbors": []})
+        with mock.patch.object(propose_mod.vectors_mod, "retrieve_hybrid_report",
+                               return_value=empty), \
                 mock.patch.object(propose_mod.providers, "chat_json",
                                   return_value=self._full("return a + b")) as chat, \
                 mock.patch.object(propose_mod.aux_mod,
                                   "summarize_hypothesis", return_value=None):
             report = propose_mod.run_propose(
-                self.repo, "unrelated request with no matching words")
+                self.repo, "unrelated request with no matching words",
+                diff=False)
 
         self.assertTrue(report["ok"], report)
         prompt = chat.call_args.args[2]

@@ -56,7 +56,7 @@ class TestCustomProvider(unittest.TestCase):
                                           {"path": "calc.py", "content": fixed}]})
                                       ) as urlopen:
                 report = propose_mod.run_propose(repo, "fix add",
-                                                 provider="custom")
+                                                 provider="custom", diff=False)
             self.assertTrue(report["ok"], report)
             self.assertEqual(report["provider"], "custom")
             request = urlopen.call_args.args[0]

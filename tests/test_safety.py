@@ -37,6 +37,7 @@ class TestSafety(unittest.TestCase):
         return self.source.replace(BUG, "return a + b")
 
     def _run(self, files, **kwargs):
+        kwargs.setdefault("diff", False)
         with mock.patch.object(propose_mod.providers, "chat_json",
                                return_value={"files": files}), \
                 mock.patch.object(propose_mod.aux_mod, "summarize_hypothesis",
@@ -105,9 +106,10 @@ class TestSafety(unittest.TestCase):
         (self.repo / "mod.py").write_text(body)
         sym = graph_mod.Symbol("head", "function", "mod.py", 1, end_line=2)
         prompt = propose_mod.build_prompt("edit head", [sym], self.repo)
+        self.assertIn("REPO MAP (signatures, importance-ranked):", prompt)
         self.assertIn("def head", prompt)
         self.assertIn("def tail_marker", prompt)
-        self.assertIn("calls:", prompt)
+        self.assertLess(prompt.index("REPO MAP"), prompt.index("CURRENT FILES"))
 
     def test_prompt_marks_files_past_the_cap(self):
         (self.repo / "big.py").write_text("A" * (propose_mod.PROMPT_FILE_CHAR_CAP + 50))
@@ -115,6 +117,12 @@ class TestSafety(unittest.TestCase):
         prompt = propose_mod.build_prompt("edit", [sym], self.repo)
         self.assertIn("truncated 50 characters", prompt)
         self.assertNotIn("A" * (propose_mod.PROMPT_FILE_CHAR_CAP + 50), prompt)
+        # Signature map is capped separately so a huge first line cannot
+        # smuggle the uncapped body into the prompt header.
+        self.assertLessEqual(
+            len(graph_mod.signature_line(self.repo, sym)),
+            graph_mod.SIGNATURE_CHAR_CAP + 3,
+        )
 
     def test_propose_lints_only_changed_python_files(self):
         seen = {}
@@ -130,7 +138,7 @@ class TestSafety(unittest.TestCase):
                                       {"path": "calc.py", "content": self._fixed()}]}), \
                 mock.patch.object(propose_mod.aux_mod, "summarize_hypothesis",
                                   return_value=None):
-            report = propose_mod.run_propose(self.repo, "fix add")
+            report = propose_mod.run_propose(self.repo, "fix add", diff=False)
         self.assertTrue(report["ok"], report)
         self.assertEqual(seen["lint_paths"], ["calc.py"])
 
