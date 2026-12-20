@@ -1,0 +1,3 @@
+{"id": "sample-add", "repo": "sample_repo", "query": "fix the off-by-one in add()", "gold_symbols": ["calc.py::function::add"]}
+{"id": "sample-double", "repo": "sample_repo", "query": "update double to use a different helper", "gold_symbols": ["calc.py::function::double"]}
+{"id": "fanin-format", "repo": "fanin_pkg", "query": "change the format_error message prefix", "gold_symbols": ["core.py::function::format_error"]}
