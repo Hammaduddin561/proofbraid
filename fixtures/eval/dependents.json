@@ -1,0 +1,26 @@
+{
+  "format_error": {
+    "file": "core.py",
+    "kind": "function",
+    "dependents": [
+      "callers.py::function::handle_missing",
+      "callers.py::function::handle_denied",
+      "callers.py::function::handle_broken"
+    ]
+  },
+  "validate": {
+    "file": "core.py",
+    "kind": "function",
+    "dependents": [
+      "callers.py::function::checked"
+    ]
+  },
+  "add": {
+    "repo": "sample_repo",
+    "file": "calc.py",
+    "kind": "function",
+    "dependents": [
+      "calc.py::function::double"
+    ]
+  }
+}
