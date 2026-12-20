@@ -98,7 +98,10 @@ class TestDiffMode(unittest.TestCase):
         report = self._run_diff(repo, self._proposal(bad_diff))
 
         self.assertFalse(report["ok"])
-        self.assertIn("removed line does not match", report["error"])
+        self.assertTrue(
+            "does not match" in report["error"]
+            or "hunk context does not match" in report["error"],
+            report["error"])
         self.assertEqual((repo / "calc.py").read_bytes(), original)
         self.assertEqual(store.load_hypotheses(repo), [])
 

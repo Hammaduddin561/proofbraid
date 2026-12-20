@@ -145,7 +145,7 @@ class TestSafety(unittest.TestCase):
     def test_lint_targets_skip_the_rest_of_the_repo(self):
         calls = []
 
-        def fake_run(cmd, cwd, timeout=120):
+        def fake_run(cmd, cwd, timeout=120, env=None):
             calls.append(cmd)
             return 0, ""
 

@@ -225,12 +225,51 @@ def _task_words(task: str) -> set[str]:
     return {w for w in words if len(w) > 2}
 
 
+def reverse_dependents(graph: Graph, seeds: list[Symbol],
+                       limit: int = 12) -> list[Symbol]:
+    """Rank symbols that depend on ``seeds`` (callers), DADG-style.
+
+    Weighted by call multiplicity toward a seed and a same-file boost.
+    Returns dependents only (not the seeds themselves), highest weight first.
+    """
+    if not seeds:
+        return []
+    seed_keys = {_symbol_key(s) for s in seeds}
+    seed_names = {s.name for s in seeds}
+    seed_files = {s.file for s in seeds}
+    scored: list[tuple[float, str, Symbol]] = []
+    for sym in graph.symbols:
+        key = _symbol_key(sym)
+        if key in seed_keys:
+            continue
+        weight = 0.0
+        for call in sym.calls:
+            if call in seed_names:
+                weight += 1.0
+        if weight <= 0:
+            continue
+        if sym.file in seed_files:
+            weight *= 1.5
+        scored.append((-weight, key, sym))
+    scored.sort()
+    return [sym for _, _, sym in scored[:limit]]
+
+
 def expand_neighbors(graph: Graph, seeds: list[Symbol],
                      limit: int = 12) -> list[Symbol]:
-    """Keep seeds, then append direct callees and callers up to ``limit``."""
+    """Keep seeds, then append reverse dependents, callees, and callers."""
     picked = list(seeds)
     seen = {_symbol_key(s) for s in picked}
     seed_names = {s.name for s in seeds}
+    # Prefer reverse dependents of seeds (impact surface) before callees.
+    for sym in reverse_dependents(graph, seeds, limit=limit):
+        key = _symbol_key(sym)
+        if key in seen:
+            continue
+        picked.append(sym)
+        seen.add(key)
+        if len(picked) >= limit:
+            return picked[:limit]
     # Callees named by a seed.
     for sym in graph.symbols:
         if _symbol_key(sym) in seen:
@@ -240,7 +279,8 @@ def expand_neighbors(graph: Graph, seeds: list[Symbol],
             seen.add(_symbol_key(sym))
             if len(picked) >= limit:
                 return picked[:limit]
-    # Callers that name a seed.
+    # Remaining callers that name a seed (covers name collisions reverse
+    # dependents may have already filled).
     for sym in graph.symbols:
         if _symbol_key(sym) in seen:
             continue
@@ -411,20 +451,53 @@ _PY_LINE = re.compile(r"""((?:[\w.-]+/)*[\w.-]+\.py):(\d+)""")
 _BUILTINS = set(dir(builtins))
 
 
+_HOOK_NAMES = {"conftest.py", "sitecustomize.py", "usercustomize.py"}
+
+
+def is_hook_rel(rel: str) -> bool:
+    """True for pytest/import hooks that can rewrite test outcomes."""
+    path = Path(rel.replace("\\", "/"))
+    name = path.name.lower()
+    if name in _HOOK_NAMES:
+        return True
+    return name.endswith(".pth")
+
+
 def is_test_rel(rel: str) -> bool:
     """True for files that can change what the test suite accepts.
 
     Pytest and unittest collect ``test_*.py`` and ``*_test.py``. A
-    ``tests`` or ``test`` directory is the suite too, and ``conftest.py``
-    changes fixtures without being collected as a test itself.
+    ``tests`` or ``test`` directory is the suite too. Oracle hooks
+    (``conftest.py``, ``sitecustomize.py``, ``*.pth``, …) change
+    fixtures or import machinery without being collected as tests.
     """
     path = Path(rel.replace("\\", "/"))
     name = path.name.lower()
-    if name in {"conftest.py", "sitecustomize.py", "usercustomize.py"}:
+    if is_hook_rel(rel):
         return True
     if name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py")):
         return True
+    if name.endswith(".py") and name.startswith("pytest_"):
+        return True
     return any(part in {"tests", "test"} for part in path.parts[:-1])
+
+
+def oracle_rels(root: Path) -> list[str]:
+    """Every relative path in ``root`` that can rewrite the acceptance suite."""
+    root = root.resolve()
+    found: list[str] = []
+    for path in iter_python_files(root):
+        rel = path.relative_to(root).as_posix()
+        if is_test_rel(rel):
+            found.append(rel)
+    # ``*.pth`` files are not collected by iter_python_files.
+    for path in root.rglob("*.pth"):
+        if not path.is_file() or path.is_symlink():
+            continue
+        if any(part in IGNORE_DIRS for part in path.relative_to(root).parts):
+            continue
+        found.append(path.relative_to(root).as_posix())
+    return sorted(set(found))
 
 
 def _parse(text: str) -> ast.AST | None:

@@ -130,7 +130,9 @@ class TestRetry(unittest.TestCase):
         self.assertFalse((self.repo / "conftest.py").exists())
         self.assertIn("return a + b\n", (self.repo / "calc.py").read_text())
 
-    def test_given_existing_conftest_when_updated_then_proposal_is_allowed(self):
+    def test_given_existing_conftest_when_updated_with_good_fix_then_ok(self):
+        # Hook edits are quarantined during acceptance; a real production
+        # fix still lands, and the proposed conftest is checked afterwards.
         conftest = self.repo / "conftest.py"
         conftest.write_text("# existing config\n")
         proposal = self._full("return a + b")
@@ -140,6 +142,7 @@ class TestRetry(unittest.TestCase):
         report, _ = self._run([proposal])
 
         self.assertTrue(report["ok"], report)
+        self.assertIn("model_tests_checked", report["oracle"])
 
     def test_given_no_retrieval_matches_when_proposing_then_prompt_includes_code(self):
         empty = ([], {"mode": "lexical", "task": "x", "seed_count": 0,

@@ -24,6 +24,7 @@ proofbraid index <repo>                 parse repo -> .proofbraid/graph.json
 proofbraid graph <repo>                 print symbols and call edges
 proofbraid vectors <repo>               build local hybrid retrieval shards
 proofbraid retrieve <repo> "task"       show retrieval seeds/neighbors (JSON)
+proofbraid eval retrieve [--budget N]   offline Recall@N on frozen fixtures
 proofbraid propose <repo> "task" [--provider meta|baseten|custom] [--full] [--retry N] [--apply]
 proofbraid verify <repo>                run the verification loop directly
 proofbraid hypotheses <repo>            list recorded hypotheses
@@ -36,46 +37,50 @@ proofbraid mcp                          run the MCP server on stdio
 What `propose` does:
 
 1. It retrieves spans by fusing lexical matches with local vector
-   similarity (RRF, k=60), expands callers/callees, then ranks them by
-   personalized importance on the call graph. Lexical retrieval is the
-   proven fallback when no vectors exist. The propose report includes a
-   `retrieval` object; `proofbraid retrieve` prints the same shape without
-   calling a model.
+   similarity (RRF, k=60), expands reverse dependents then callees/callers,
+   then ranks them by personalized importance on the call graph. Lexical
+   retrieval is the proven fallback when no vectors exist. The propose
+   report includes a `retrieval` object; `proofbraid retrieve` prints the
+   same shape without calling a model. `proofbraid eval retrieve` scores
+   patch localization and dependent recall on frozen fixtures (no network).
 2. It asks the chosen provider for a proposal. By default the model
    returns one unified diff per file. With `--full` it returns full new
    file contents as JSON instead.
 3. It writes the proposal into a disposable temp copy of the repo. In diff
-   mode every diff is parsed strictly and applied in memory first. A
-   malformed diff (bad header, bad hunk header, wrong line counts, context
-   that does not match, unsafe path, or a file deletion) fails the whole
-   proposal with a clear message, and nothing is partly applied.
+   mode every diff is applied in memory first with exact content match.
+   Wrong `@@` line numbers are tolerated when the hunk context matches
+   uniquely; ambiguous or non-matching context fails closed. A malformed
+   diff (bad header, bad hunk header, wrong line counts, unsafe path, or
+   a file deletion) fails the whole proposal, and nothing is partly applied.
 4. It runs verification on the temp copy: `py_compile`, a linter when one
-   is installed, and pytest or unittest when tests exist. The acceptance
-   oracle is the repo's pre-existing tests, with any test file the model
-   added or edited quarantined for that run. Those model-touched tests are
-   checked afterwards and cannot be the reason a production change passes.
-   A test-only proposal can still land when the new tests pass against the
-   current code. A new bare call or import in a production file fails the
-   attempt when it does not resolve to a builtin, a symbol in the graph, or
-   a name defined in the proposal.
+   is installed, and pytest or unittest when tests exist. Verify
+   subprocesses get a scrubbed environment (no provider keys). The
+   acceptance oracle is the repo's pre-existing tests and hooks: when any
+   production file changes, every pre-existing test/hook path is reset for
+   that run (including `conftest.py` / `sitecustomize.py` / `*.pth`).
+   Model-touched tests are checked afterwards and cannot be the reason a
+   production change passes. A test-only proposal can still land when the
+   new tests pass against the current code. A new bare call or import in a
+   production file fails the attempt when it does not resolve to a builtin,
+   a symbol in the graph, or a name defined in the proposal. New hook files
+   are blocked.
 5. On a pass it saves the hypothesis, including the unified diff and which
    oracle ran, appends superseded verified rows to
    `.proofbraid/evictions.json`, and applies the change only with
    `--apply`. On a failure it reports the reasons and leaves the real repo
    untouched.
 
-The prompt starts with a compact signature map of the ranked symbols,
-then the current text of each related file, capped at 24,000 characters,
-so a full-file rewrite can preserve bytes the model was not asked to
-change. Both modes reject paths that leave the repo: absolute paths,
-`..`, backslashes, symlinks, `.git`, and files the sandbox copy does not
-include (`.env`, virtualenvs, `node_modules`, caches). Writes do not
-follow symlinks. During `propose`, the linter runs only on the changed
-Python files, so lint debt elsewhere does not block a fix.
-`proofbraid verify` still checks the whole repo. A new Python file marks
-the graph stale, and the daemon rebuilds vector shards when it
-re-indexes. Live hypotheses are listed by `hypotheses`; superseded ones
-are listed by `evictions`.
+The prompt starts with a budgeted signature map of the ranked symbols,
+then full bodies for the top few files (neighbors stay signature-only),
+each body capped at 24,000 characters. Both modes reject paths that leave
+the repo: absolute paths, `..`, backslashes, symlinks, `.git`, and files
+the sandbox copy does not include (`.env`, virtualenvs, `node_modules`,
+caches, `.git`). Writes do not follow symlinks. During `propose`, the
+linter runs only on the changed Python files, so lint debt elsewhere does
+not block a fix. `proofbraid verify` still checks the whole repo. A new
+Python file marks the graph stale, and the daemon rebuilds vector shards
+when it re-indexes. Live hypotheses are listed by `hypotheses`; superseded
+ones are listed by `evictions`.
 
 `--retry N` allows up to N total attempts (default 1, capped at 5). When
 an attempt fails verification, the same provider is asked again. The
@@ -103,6 +108,7 @@ python3 -m venv .venv
 .venv/bin/proofbraid index examples/sample_repo
 .venv/bin/proofbraid graph examples/sample_repo
 .venv/bin/proofbraid retrieve examples/sample_repo "fix the off by one in add()"
+.venv/bin/proofbraid eval retrieve
 .venv/bin/proofbraid verify examples/sample_repo
 .venv/bin/proofbraid propose examples/sample_repo "fix the off by one in add()"
 .venv/bin/proofbraid propose examples/sample_repo "fix the off by one in add()" --full
@@ -229,14 +235,15 @@ the repo. They are not configured or tested live. Verification runs locally, and
 - The indexer covers Python only, using the standard library `ast`
   module. There is no tree-sitter and no JS or TS support.
 - `propose` returns unified diffs by default. `--full` requests complete
-  file contents. Diffs parse strictly: exact context only, with no fuzzy
-  matching.
+  file contents. Diffs require exact context; `@@` line numbers may be
+  wrong when the hunk still matches uniquely. There is no fuzzy matching.
 - Vectors are hashed TF-IDF (standard library, 256 dimensions), not
   neural embeddings.
-- Hybrid retrieval is experimental. Use `proofbraid retrieve` to measure
-  lexical vs hybrid seeds before trusting the fused path. Lexical
-  retrieval is the proven fallback.
-- Verification runs locally. There is no live sandbox.
+- Hybrid retrieval is experimental. Use `proofbraid retrieve` and
+  `proofbraid eval retrieve` to measure lexical vs hybrid and dependent
+  recall on fixtures. Lexical retrieval is the proven fallback.
+- Verification runs locally with a scrubbed child environment. There is
+  no live sandbox.
 - Two proposers are supported: Meta Model API (primary) and Baseten hosted Muse Spark Open (second).
 - `--provider custom` and `proofbraid mcp` are covered by mocked tests only and have not been run live against a model or an agent.
 - Indexed files carry provenance: a SHA-256 content hash, plus git HEAD
@@ -246,6 +253,7 @@ the repo. They are not configured or tested live. Verification runs locally, and
 - Symlinked files and directories are not indexed or edited.
 - `propose` lints the files it would change. `verify` lints the repo.
 - A production change is not accepted on the strength of a test the model
-  added or edited. Pre-existing tests are quarantined from that edit and
-  run first. Test-only edits can land when they pass against the current
-  code. New bare calls and imports in production files must resolve.
+  added or edited. When production files change, every pre-existing
+  test/hook path is reset for the acceptance run first. Test-only edits
+  can land when they pass against the current code. New bare calls and
+  imports in production files must resolve.

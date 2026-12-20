@@ -58,8 +58,11 @@ SYSTEM_PROMPT = (
 MAX_RETRY = 5
 RETRY_ERROR_LIMIT = 4000
 PROMPT_FILE_CHAR_CAP = 24_000
+PROMPT_MAP_CHAR_CAP = 4_000
+PROMPT_BODY_FILE_LIMIT = 3
 
 _COPY_SKIP_NAMES = {
+    ".git",
     ".proofbraid",
     "__pycache__",
     ".venv",
@@ -77,14 +80,75 @@ DIFF_SYSTEM_PROMPT = (
     "object: {\"files\": [{\"path\": \"relative/path.py\", \"diff\": "
     "\"unified diff\"}]}. Each diff must contain exactly one --- a/path "
     "and +++ b/path header pair, followed by valid @@ hunk headers. "
-    "Context lines must match the current file exactly. Use /dev/null only "
+    "Context and removed lines must match the current file exactly; "
+    "@@ line numbers may be approximate. Use /dev/null only "
     "as the old path for a new file; do not delete files. Include no prose "
     "outside the JSON object."
 )
 
 
+def _parse_hunk_body(lines: list[str], start: int
+                     ) -> tuple[list[tuple[str, str]], int, int, int]:
+    """Parse hunk body lines. Returns (ops, next_index, old_count, new_count)."""
+    ops: list[tuple[str, str]] = []
+    pos = start
+    seen_old = 0
+    seen_new = 0
+    while pos < len(lines) and not lines[pos].startswith("@@"):
+        line = lines[pos]
+        if line == "\\ No newline at end of file":
+            pos += 1
+            continue
+        if not line or line[0] not in " +-":
+            raise ValueError("malformed hunk line")
+        marker, text = line[0], line[1:]
+        ops.append((marker, text))
+        if marker in " -":
+            seen_old += 1
+        if marker in " +":
+            seen_new += 1
+        pos += 1
+    return ops, pos, seen_old, seen_new
+
+
+def _find_hunk_anchor(source: list[str], old_lines: list[str],
+                      start_from: int, hinted: int | None
+                      ) -> int:
+    """Locate where a hunk's old lines begin. Prefer the @@ hint when valid.
+
+    Content must match exactly. If the hint is wrong, search forward from
+    ``start_from`` and require a unique match (Aider-style content anchor).
+    """
+    if not old_lines:
+        if hinted is not None and start_from <= hinted <= len(source):
+            return hinted
+        return start_from
+
+    def matches_at(index: int) -> bool:
+        if index < 0 or index + len(old_lines) > len(source):
+            return False
+        return source[index:index + len(old_lines)] == old_lines
+
+    if hinted is not None and hinted >= start_from and matches_at(hinted):
+        return hinted
+
+    hits = [
+        i for i in range(start_from, len(source) - len(old_lines) + 1)
+        if matches_at(i)
+    ]
+    if len(hits) == 1:
+        return hits[0]
+    if not hits:
+        raise ValueError("hunk context does not match the source")
+    raise ValueError("hunk context matches multiple locations")
+
+
 def apply_unified_diff(original: str, diff: str) -> str:
-    """Apply a strict, exact-context unified diff to one file's text."""
+    """Apply a unified diff with exact content match.
+
+    @@ line numbers are used when they land on matching context; otherwise
+    the hunk is anchored by unique exact content (no fuzzy matching).
+    """
     if not isinstance(diff, str):
         raise ValueError("diff must be text")
     lines = diff.splitlines()
@@ -106,10 +170,10 @@ def apply_unified_diff(original: str, diff: str) -> str:
             raise ValueError("file headers refer to different paths")
 
     source = original.splitlines()
-    result = []
+    result: list[str] = []
     source_pos = 0
     line_pos = 2
-    last_old_start = None
+    last_anchor = -1
     hunk_count = 0
     hunk_re = re.compile(
         r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$")
@@ -119,48 +183,33 @@ def apply_unified_diff(original: str, diff: str) -> str:
             raise ValueError("malformed hunk header")
         old_start = int(match.group(1))
         old_count = int(match.group(2) or 1)
-        new_start = int(match.group(3))
         new_count = int(match.group(4) or 1)
         if (old_start < (1 if old_count else 0)
-                or new_start < (1 if new_count else 0)):
+                or int(match.group(3)) < (1 if new_count else 0)):
             raise ValueError("invalid hunk line position")
-        if last_old_start is not None and old_start <= last_old_start:
-            raise ValueError("hunks are not in ascending order")
-        old_index = old_start if old_count == 0 else old_start - 1
-        if old_index < source_pos or old_index > len(source):
-            raise ValueError("hunk overlaps or starts beyond the source")
-        result.extend(source[source_pos:old_index])
-        source_pos = old_index
-        expected_new_start = len(result) + (1 if new_count else 0)
-        if new_start != expected_new_start:
-            raise ValueError("hunk new line position does not match")
 
-        line_pos += 1
-        seen_old = 0
-        seen_new = 0
-        while line_pos < len(lines) and not lines[line_pos].startswith("@@"):
-            line = lines[line_pos]
-            if line == "\\ No newline at end of file":
-                line_pos += 1
-                continue
-            if not line or line[0] not in " +-":
-                raise ValueError("malformed hunk line")
-            marker, text = line[0], line[1:]
+        ops, line_pos, seen_old, seen_new = _parse_hunk_body(lines, line_pos + 1)
+        if seen_old != old_count or seen_new != new_count:
+            raise ValueError("hunk line counts do not match the header")
+
+        old_lines = [text for marker, text in ops if marker in " -"]
+        hinted = None if old_count == 0 else old_start - 1
+        if old_count == 0:
+            hinted = old_start  # insertion after this many lines (0-based index)
+        anchor = _find_hunk_anchor(source, old_lines, source_pos, hinted)
+        if anchor < last_anchor:
+            raise ValueError("hunks are not in ascending order")
+        result.extend(source[source_pos:anchor])
+        source_pos = anchor
+        for marker, text in ops:
             if marker in " -":
                 if source_pos >= len(source) or source[source_pos] != text:
                     reason = "context line" if marker == " " else "removed line"
                     raise ValueError(f"{reason} does not match the source")
                 source_pos += 1
-                seen_old += 1
-            if marker in " +":
-                seen_new += 1
             if marker != "-":
                 result.append(text)
-            line_pos += 1
-
-        if seen_old != old_count or seen_new != new_count:
-            raise ValueError("hunk line counts do not match the header")
-        last_old_start = old_start
+        last_anchor = anchor
         hunk_count += 1
 
     if not hunk_count:
@@ -265,26 +314,42 @@ def _hashes(root: Path, files: list[str]) -> dict[str, str]:
 
 
 def build_prompt(task: str, spans: list[graph_mod.Symbol], root: Path) -> str:
-    """Task, compact signature map, and the current text of each related file.
+    """Task, budgeted signature map, and bodies for the top-ranked files.
 
     Full-file proposals have to return the whole file. A short snippet hides
     the tail, and the model then deletes code it was never shown. The map
-    (Aider/CCE-style) puts signatures first so the model sees interfaces
-    before bodies.
+    (Aider/CCE-style) puts signatures first under a char budget; only the
+    top ``PROMPT_BODY_FILE_LIMIT`` files get full bodies so neighbors stay
+    signature-only.
     """
     parts = [f"TASK: {task}\n", "REPO MAP (signatures, importance-ranked):"]
     files: list[str] = []
+    map_chars = 0
     for sym in spans:
         sig = graph_mod.signature_line(root, sym)
         calls = f"  calls: {', '.join(sym.calls)}" if sym.calls else ""
-        parts.append(f"- {sym.file}:{sym.line}  {sig}{calls}")
+        line = f"- {sym.file}:{sym.line}  {sig}{calls}"
+        if map_chars and map_chars + len(line) + 1 > PROMPT_MAP_CHAR_CAP:
+            parts.append(
+                f"...[map truncated at {PROMPT_MAP_CHAR_CAP} characters; "
+                "prefer the ranked files below]")
+            break
+        parts.append(line)
+        map_chars += len(line) + 1
         if sym.file not in files:
             files.append(sym.file)
+    body_files = files[:PROMPT_BODY_FILE_LIMIT]
+    skipped = files[PROMPT_BODY_FILE_LIMIT:]
     parts.append(
         "\nCURRENT FILES (return a complete replacement, or a diff against these bytes):"
     )
-    for rel in files:
+    for rel in body_files:
         parts.append(f"\n--- {rel} ---\n{_file_for_prompt(root / rel)}")
+    if skipped:
+        parts.append(
+            "\nSIGNATURE-ONLY (no body; edit only if the map is enough, "
+            "else keep unchanged): " + ", ".join(skipped)
+        )
     return "\n".join(parts)
 
 
@@ -468,7 +533,7 @@ def _repo_has_tests(root: Path) -> bool:
 
 
 def _quarantine_tests(real_root: Path, tmp_path: Path, rels: list[str]) -> None:
-    """Put the pre-existing tests back and drop tests the proposal added."""
+    """Put the pre-existing tests/hooks back and drop ones the proposal added."""
     for rel in rels:
         dest = contained_path(tmp_path, rel)
         if dest is None:
@@ -483,7 +548,26 @@ def _quarantine_tests(real_root: Path, tmp_path: Path, rels: list[str]) -> None:
 
 def _restore_tests(tmp_path: Path, contents: dict[str, str], rels: list[str]) -> None:
     for rel in rels:
-        _write_inside(tmp_path, rel, contents[rel].encode("utf-8"))
+        if rel in contents:
+            _write_inside(tmp_path, rel, contents[rel].encode("utf-8"))
+
+
+def _oracle_quarantine_rels(real_root: Path, changed: list[str],
+                            prod_rels: list[str]) -> list[str]:
+    """Oracle paths to reset for the acceptance run.
+
+    When production files change, reset every pre-existing test/hook in the
+    repo (SWE-bench graded-file reset), not only the paths the proposal
+    listed. Proposal-added oracle files are included so they are removed
+    for the baseline pass.
+    """
+    if not prod_rels:
+        return [rel for rel in changed if graph_mod.is_test_rel(rel)]
+    rels = set(graph_mod.oracle_rels(real_root))
+    for rel in changed:
+        if graph_mod.is_test_rel(rel):
+            rels.add(rel)
+    return sorted(rels)
 
 
 def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
@@ -504,9 +588,7 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
         target = contained_path(root, rel)
         if target is None:
             continue
-        name = target.name.lower()
-        if ((name in {"sitecustomize.py", "usercustomize.py", "conftest.py"}
-             or name.endswith(".pth")) and not target.is_file()):
+        if graph_mod.is_hook_rel(rel) and not target.is_file():
             return {"ok": False,
                     "error": f"proposal adds protected file {rel!r}",
                     "provider": provider_used, "provider_attempts": attempts,
@@ -604,11 +686,13 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
 
         test_rels = [rel for rel in changed if graph_mod.is_test_rel(rel)]
         prod_rels = [rel for rel in changed if rel not in test_rels]
-        # Production edits are judged by the tests that already existed.
-        # Model-written tests are put back only after that run passes, and
-        # a failure there cannot be overruled by the tests the model wrote.
-        if prod_rels and test_rels:
-            _quarantine_tests(root, tmp_path, test_rels)
+        # Production edits are judged by the tests/hooks that already existed.
+        # When any production file changes, every pre-existing oracle path is
+        # reset (not only proposal-touched ones). Model-written tests are put
+        # back only after that run passes, and cannot overrule the baseline.
+        quarantine_rels = _oracle_quarantine_rels(root, changed, prod_rels)
+        if prod_rels and quarantine_rels:
+            _quarantine_tests(root, tmp_path, quarantine_rels)
         checked = _checked(sandbox)
         if checked is None:
             return {"ok": False, "error": f"unknown sandbox {sandbox!r}",
@@ -620,9 +704,10 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
             if not test_rels and not _repo_has_tests(root):
                 oracle_name = "compile_lint"
             return _rejected(failures, via, oracle_name)
-        if prod_rels and test_rels:
+        model_oracle_rels = [rel for rel in test_rels if rel in new_contents]
+        if prod_rels and model_oracle_rels:
             try:
-                _restore_tests(tmp_path, new_contents, test_rels)
+                _restore_tests(tmp_path, new_contents, model_oracle_rels)
             except (OSError, ValueError) as exc:
                 return {"ok": False, "error": f"could not restore proposed tests: {exc}",
                         "provider": provider_used, "mode": mode,

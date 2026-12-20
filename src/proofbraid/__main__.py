@@ -6,6 +6,7 @@ Usage:
     python3 -m proofbraid verify <repo>
     python3 -m proofbraid propose <repo> "task description" [--full] [--retry N] [--apply]
     python3 -m proofbraid retrieve <repo> "task description"
+    python3 -m proofbraid eval retrieve [--budget N]
     python3 -m proofbraid daemon <repo> [--interval SECONDS] [--once]
     python3 -m proofbraid hypotheses <repo>
     python3 -m proofbraid evictions <repo>
@@ -81,6 +82,13 @@ def _cmd_propose(args) -> int:
 def _cmd_retrieve(args) -> int:
     _graph, _spans, report = propose_mod.retrieve_for_task(
         Path(args.repo), args.task)
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+def _cmd_eval_retrieve(args) -> int:
+    from proofbraid import eval_retrieve as eval_mod  # noqa: E402
+    report = eval_mod.run_eval(budget=args.budget)
     print(json.dumps(report, indent=2))
     return 0
 
@@ -183,6 +191,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("repo")
     p.add_argument("task")
     p.set_defaults(func=_cmd_retrieve)
+
+    p = sub.add_parser("eval", help="offline measurement harnesses")
+    eval_sub = p.add_subparsers(dest="eval_command", required=True)
+    pe = eval_sub.add_parser(
+        "retrieve",
+        help="score patch localization + dependent recall on frozen fixtures")
+    pe.add_argument("--budget", type=int, default=8, metavar="N",
+                    help="symbol budget for Recall@N (default 8)")
+    pe.set_defaults(func=_cmd_eval_retrieve)
 
     p = sub.add_parser("daemon")
     p.add_argument("repo")

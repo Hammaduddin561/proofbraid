@@ -12,12 +12,17 @@ Runs, in order, against a repo copy (never the real repo directly):
    otherwise unittest discovery. No tests found is not a failure — it
    just means step 3 contributes nothing.
 
+Verify subprocesses inherit a scrubbed environment: an allowlist of
+non-secret process variables only. Provider keys and cloud credentials
+from the host are never visible to compile/lint/test code.
+
 Returns a list of failure strings; empty means verified.
 """
 
 from __future__ import annotations
 
 import importlib.util
+import os
 import shutil
 import subprocess
 import sys
@@ -25,11 +30,43 @@ from pathlib import Path, PureWindowsPath
 
 from . import graph as graph_mod
 
+# Host env keys that are safe to pass into verify children. Secrets
+# (MODEL_API_KEY, AWS_*, GITHUB_TOKEN, …) are omitted by design.
+_ENV_ALLOW = {
+    "PATH", "PATHEXT", "HOME", "USER", "LOGNAME", "SHELL", "TERM",
+    "TMPDIR", "TEMP", "TMP", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE",
+    "LC_MESSAGES", "SYSTEMROOT", "SYSTEMDRIVE", "COMSPEC", "WINDIR",
+    "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+    "PYTHONDONTWRITEBYTECODE", "PYTHONIOENCODING", "PYTHONUTF8",
+    "PYTHONHASHSEED", "TZ",
+}
 
-def _run(cmd: list[str], cwd: Path, timeout: int = 120) -> tuple[int, str]:
+
+def scrubbed_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Build a minimal env for verify subprocesses (allowlist, not denylist)."""
+    env: dict[str, str] = {}
+    for key in _ENV_ALLOW:
+        value = os.environ.get(key)
+        if value is not None:
+            env[key] = value
+    for key, value in os.environ.items():
+        if key.startswith("LC_") and key not in env:
+            env[key] = value
+    # Keep the interpreter that launched us discoverable without inheriting
+    # PYTHONPATH from a host that may point at unrelated packages.
+    env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _run(cmd: list[str], cwd: Path, timeout: int = 120,
+         env: dict[str, str] | None = None) -> tuple[int, str]:
+    child_env = env if env is not None else scrubbed_env()
     try:
         proc = subprocess.run(
-            cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout
+            cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout,
+            env=child_env,
         )
         return proc.returncode, (proc.stdout + proc.stderr).strip()
     except subprocess.TimeoutExpired:
@@ -91,14 +128,19 @@ def verify_repo(root: Path, lint_paths: list[str] | None = None) -> list[str]:
         for p in py_files
     ) or (root / "tests").exists()
     if has_tests:
+        # Disable plugin autoload so a leftover host plugin cannot rewrite
+        # outcomes. Repo conftest.py still loads when present; propose
+        # quarantines oracle hooks during the acceptance pass.
+        test_env = scrubbed_env({"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"})
         if importlib.util.find_spec("pytest"):
             code, out = _run(
-                [sys.executable, "-m", "pytest", "-q"], cwd=root, timeout=300
+                [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"],
+                cwd=root, timeout=300, env=test_env,
             )
         else:
             code, out = _run(
                 [sys.executable, "-m", "unittest", "discover", "-q"],
-                cwd=root, timeout=300,
+                cwd=root, timeout=300, env=test_env,
             )
         if code != 0:
             failures.append(f"tests failed:\n{out[-2000:]}")
