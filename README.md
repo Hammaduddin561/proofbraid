@@ -25,12 +25,12 @@ proofbraid graph <repo>                 print symbols and call edges
 proofbraid vectors <repo>               build local hybrid retrieval shards
 proofbraid retrieve <repo> "task"       show retrieval seeds/neighbors (JSON)
 proofbraid eval retrieve [--budget N]   offline Recall@N on frozen fixtures
-proofbraid propose <repo> "task" [--provider meta|baseten|custom] [--full] [--retry N] [--apply]
+proofbraid propose <repo> "task" [--provider meta|baseten|custom] [--full] [--retry N] [--apply] [--sandbox local|bwrap|modal] [--mutant-probe N]
 proofbraid verify <repo>                run the verification loop directly
 proofbraid hypotheses <repo>            list recorded hypotheses
 proofbraid evictions <repo>             list superseded verified hypotheses
 proofbraid providers                    show provider roles and config state
-proofbraid daemon <repo> [--once]       reindex on file change
+proofbraid daemon <repo> [--once]       surgical reindex on file change
 proofbraid mcp                          run the MCP server on stdio
 ```
 
@@ -38,67 +38,63 @@ What `propose` does:
 
 1. It retrieves spans by fusing lexical matches with local vector
    similarity (RRF, k=60), expands reverse dependents then callees/callers,
-   then ranks them by personalized importance on the call graph. Lexical
-   retrieval is the proven fallback when no vectors exist. The propose
-   report includes a `retrieval` object; `proofbraid retrieve` prints the
-   same shape without calling a model. `proofbraid eval retrieve` scores
-   patch localization and dependent recall on frozen fixtures (no network).
+   then ranks them by personalized importance on the call graph. Localization
+   is hierarchical: ranked files → skeleton/signature map → ±N edit windows
+   around top symbols (Agentless-style). Lexical retrieval is the proven
+   fallback when no vectors exist. The propose report includes a `retrieval`
+   object; `proofbraid retrieve` prints the same shape without calling a
+   model. `proofbraid eval retrieve` scores patch localization and dependent
+   recall on frozen fixtures (no network).
 2. It asks the chosen provider for a proposal. By default the model
-   returns one unified diff per file. With `--full` it returns full new
-   file contents as JSON instead.
-3. It writes the proposal into a disposable temp copy of the repo. In diff
-   mode every diff is applied in memory first with exact content match.
-   Wrong `@@` line numbers are tolerated when the hunk context matches
-   uniquely; ambiguous or non-matching context fails closed. A malformed
-   diff (bad header, bad hunk header, wrong line counts, unsafe path, or
-   a file deletion) fails the whole proposal, and nothing is partly applied.
+   returns unified diffs, or SEARCH/REPLACE `edits` blocks. With `--full`
+   it returns full new file contents as JSON instead.
+3. It writes the proposal into a disposable temp copy of the repo. Diffs
+   and SEARCH/REPLACE edits are applied in memory first with exact content
+   match (indent-tolerant unique match for edits). Wrong `@@` line numbers
+   are tolerated when the hunk context matches uniquely; ambiguous or
+   non-matching context fails closed. A malformed proposal fails entirely,
+   and nothing is partly applied.
 4. It runs verification on the temp copy: `py_compile`, a linter when one
-   is installed, and pytest or unittest when tests exist. Verify
-   subprocesses get a scrubbed environment (no provider keys). The
-   acceptance oracle is the repo's pre-existing tests and hooks: when any
-   production file changes, every pre-existing test/hook path is reset for
-   that run (including `conftest.py` / `sitecustomize.py` / `*.pth`).
-   Model-touched tests are checked afterwards and cannot be the reason a
-   production change passes. A test-only proposal can still land when the
-   new tests pass against the current code. A new bare call or import in a
-   production file fails the attempt when it does not resolve to a builtin,
-   a symbol in the graph, or a name defined in the proposal. New hook files
-   are blocked.
+   is installed, and pytest or unittest when tests exist. Optional
+   `--sandbox bwrap` runs those steps under bubblewrap (fail-closed if
+   `bwrap` is missing). Verify subprocesses get a scrubbed environment
+   (no provider keys). The acceptance oracle is the repo's pre-existing
+   tests and hooks: when any production file changes, every pre-existing
+   test/hook path is reset for that run. Model-touched tests are checked
+   afterwards and cannot be the reason a production change passes. `--apply`
+   is refused when the oracle would be vacuous (no tests) unless
+   `--allow-empty-oracle`. Optional `--mutant-probe N` records cheap AST
+   mutant kills after a green run. New hook files are blocked.
 5. On a pass it saves the hypothesis, including the unified diff and which
    oracle ran, appends superseded verified rows to
    `.proofbraid/evictions.json`, and applies the change only with
    `--apply`. On a failure it reports the reasons and leaves the real repo
    untouched.
 
-The prompt starts with a budgeted signature map of the ranked symbols,
-then full bodies for the top few files (neighbors stay signature-only),
-each body capped at 24,000 characters. Both modes reject paths that leave
-the repo: absolute paths, `..`, backslashes, symlinks, `.git`, and files
-the sandbox copy does not include (`.env`, virtualenvs, `node_modules`,
-caches, `.git`). Writes do not follow symlinks. During `propose`, the
-linter runs only on the changed Python files, so lint debt elsewhere does
-not block a fix. `proofbraid verify` still checks the whole repo. A new
-Python file marks the graph stale, and the daemon rebuilds vector shards
-when it re-indexes. Live hypotheses are listed by `hypotheses`; superseded
-ones are listed by `evictions`.
+The prompt packs a budgeted signature map, then ±N edit windows for the
+top-ranked files (small files still get full bodies). Both modes reject
+paths that leave the repo: absolute paths, `..`, backslashes, symlinks,
+`.git`, and files the sandbox copy does not include (`.env`, virtualenvs,
+`node_modules`, caches, `.git`). Writes do not follow symlinks. During
+`propose`, the linter runs only on the changed Python files. The daemon
+surgically re-indexes dirty files and rebuilds only their vector shards.
+Live hypotheses are listed by `hypotheses`; superseded ones by `evictions`.
 
 `--retry N` allows up to N total attempts (default 1, capped at 5). When
 an attempt fails verification, the same provider is asked again. The
 follow-up includes the original prompt, the symbol named by the failure
-plus its callers and callees, and the verifier output (cut to 4000
-characters). It does not resend the rejected file body. The reply stays
-in the same format (diffs by default, or full files with `--full`). Every
-attempt is checked in its own fresh temp copy, and `--apply` only fires
-after a verified pass. The result JSON adds `oracle`, `retrieval`,
-`attempts_used`, and a per attempt `attempts` list. Retries are bounded;
-there is no promise that the model converges on a fix.
+plus its callers and callees, symbol-scoped snippets around lint/traceback
+locations, and the verifier output (cut to 4000 characters). It does not
+resend the rejected file body. Every attempt is checked in its own fresh
+temp copy, and `--apply` only fires after a verified pass.
 
 ```bash
 proofbraid propose examples/sample_repo "fix the off by one in add()" --retry 3
+proofbraid propose examples/sample_repo "fix add" --sandbox bwrap --mutant-probe 3
 ```
 
 The code also accepts `--provider fireworks`, `--provider all` and
-`--sandbox modal`. These exist in code but are not configured.
+`--sandbox modal`. Modal is not configured for live use here.
 
 ## How to run
 
@@ -195,15 +191,17 @@ preset.
 
 MCP (Model Context Protocol) is the open standard that lets AI agents call
 outside tools. `proofbraid mcp` runs a stdio MCP server (JSON-RPC 2.0, one
-message per line) that exposes five tools:
+message per line) that exposes six tools with risk split:
 
 - `index_repository(repo_path)`: index a repo, report files and symbols
-- `get_graph(repo_path)`: symbols and call edges, first 200 symbols
+- `get_graph(repo_path, query?, limit?)`: search/list symbols and call edges
 - `verify_repo(repo_path)`: run verification, report pass or fail
-- `propose_change(repo_path, task, provider, apply, diff, full, retry)`:
-  the propose flow, dry run by default, apply only after a verified pass.
-  Diff mode is the default; set `full: true` or `diff: false` for full
-  files. `retry` matches the CLI (default 1).
+- `propose_change(repo_path, task, provider, diff, full, retry)`: dry-run
+  propose only (never writes the real repo). Diff/SEARCH-REPLACE default;
+  `full: true` opts into full files. Missing args return tool `isError`
+  messages the model can fix.
+- `apply_verified_change(repo_path, hypothesis_id)`: destructive apply of a
+  previously verified hypothesis (separate tool, annotated destructive)
 - `list_hypotheses(repo_path)`: the recorded hypotheses
 
 Point an agent at it by using `proofbraid mcp` as the stdio command, for
@@ -234,16 +232,18 @@ the repo. They are not configured or tested live. Verification runs locally, and
 
 - The indexer covers Python only, using the standard library `ast`
   module. There is no tree-sitter and no JS or TS support.
-- `propose` returns unified diffs by default. `--full` requests complete
-  file contents. Diffs require exact context; `@@` line numbers may be
-  wrong when the hunk still matches uniquely. There is no fuzzy matching.
+- `propose` returns unified diffs (or SEARCH/REPLACE edits) by default.
+  `--full` requests complete file contents. Diffs require exact context;
+  `@@` line numbers may be wrong when the hunk still matches uniquely.
+  There is no semantic fuzzy matching.
 - Vectors are hashed TF-IDF (standard library, 256 dimensions), not
   neural embeddings.
 - Hybrid retrieval is experimental. Use `proofbraid retrieve` and
   `proofbraid eval retrieve` to measure lexical vs hybrid and dependent
   recall on fixtures. Lexical retrieval is the proven fallback.
-- Verification runs locally with a scrubbed child environment. There is
-  no live sandbox.
+- Verification runs locally with a scrubbed child environment. Optional
+  `--sandbox bwrap` fails closed when bubblewrap is missing. Modal remains
+  unconfigured for live use.
 - Two proposers are supported: Meta Model API (primary) and Baseten hosted Muse Spark Open (second).
 - `--provider custom` and `proofbraid mcp` are covered by mocked tests only and have not been run live against a model or an agent.
 - Indexed files carry provenance: a SHA-256 content hash, plus git HEAD

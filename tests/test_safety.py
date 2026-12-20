@@ -105,7 +105,9 @@ class TestSafety(unittest.TestCase):
             f"x_{i} = {i}" for i in range(40)) + "\n\ndef tail_marker():\n    return 'tail'\n"
         (self.repo / "mod.py").write_text(body)
         sym = graph_mod.Symbol("head", "function", "mod.py", 1, end_line=2)
-        prompt = propose_mod.build_prompt("edit head", [sym], self.repo)
+        # Full-body mode must show the tail so the model cannot drop it.
+        prompt = propose_mod.build_prompt(
+            "edit head", [sym], self.repo, full_bodies=True)
         self.assertIn("REPO MAP (signatures, importance-ranked):", prompt)
         self.assertIn("def head", prompt)
         self.assertIn("def tail_marker", prompt)

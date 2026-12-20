@@ -39,13 +39,14 @@ class TestMcpServer(unittest.TestCase):
         self.assertEqual(resp["result"]["serverInfo"]["name"], "proofbraid")
         self.assertIn("tools", resp["result"]["capabilities"])
 
-    def test_tools_list_returns_all_five(self):
+    def test_tools_list_returns_core_tools(self):
         [resp] = _rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         tools = resp["result"]["tools"]
         self.assertEqual({t["name"] for t in tools}, {
             "index_repository", "get_graph", "verify_repo",
-            "propose_change", "list_hypotheses"})
+            "propose_change", "apply_verified_change", "list_hypotheses"})
         self.assertTrue(all(t["description"] and t["inputSchema"] for t in tools))
+        self.assertTrue(all("annotations" in t for t in tools))
 
     def test_verify_repo_on_sample_reports_fail(self):
         [resp] = _rpc(_call("verify_repo", {"repo_path": str(SAMPLE)}))
@@ -64,6 +65,7 @@ class TestMcpServer(unittest.TestCase):
         self.assertFalse(resp["result"]["isError"])
         self.assertEqual(run.call_args.kwargs["diff"], True)
         self.assertEqual(run.call_args.kwargs["retry"], 3)
+        self.assertEqual(run.call_args.kwargs["apply"], False)
 
     def test_propose_change_defaults_to_diff_and_full_opts_out(self):
         with mock.patch.object(propose_mod, "run_propose",
@@ -109,10 +111,12 @@ class TestMcpServer(unittest.TestCase):
         self.assertIsNone(responses[0]["id"])
         self.assertEqual(responses[1]["error"]["code"], -32601)
 
-    def test_unknown_tool_and_missing_args_are_clean_errors(self):
+    def test_unknown_tool_is_protocol_error_missing_args_are_tool_errors(self):
         unknown, missing = _rpc(_call("rm_rf", {}), _call("verify_repo", {}, 2))
         self.assertEqual(unknown["error"]["code"], -32602)
-        self.assertIn("repo_path", missing["error"]["message"])
+        self.assertTrue(missing["result"]["isError"])
+        payload = json.loads(missing["result"]["content"][0]["text"])
+        self.assertIn("repo_path", payload["error"])
 
     def test_non_object_params_are_clean_errors_and_server_continues(self):
         bad_params, bad_args, listed = _rpc(
@@ -120,7 +124,7 @@ class TestMcpServer(unittest.TestCase):
             _call("verify_repo", [str(SAMPLE)], 2),
             {"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
         self.assertEqual(bad_params["error"]["code"], -32602)
-        self.assertEqual(bad_args["error"]["code"], -32602)
+        self.assertTrue(bad_args["result"]["isError"])
         self.assertIn("tools", listed["result"])
 
 

@@ -122,12 +122,21 @@ def _symbol_text(graph: graph_mod.Graph, sym: graph_mod.Symbol) -> str:
     return sym.name + "\n" + "\n".join(lines[start:end])
 
 
-def build_vectors(graph: graph_mod.Graph) -> tuple[int, int]:
+def _shard_name(rel: str) -> str:
+    return hashlib.sha256(rel.encode("utf-8")).hexdigest()[:16] + ".json"
+
+
+def build_vectors(graph: graph_mod.Graph,
+                  dirty: list[str] | None = None) -> tuple[int, int]:
     """Build per-file vector shards + a manifest. Returns (symbols, files).
 
     Shard files are named by the SHA-256 of the source file's relative
     path, and each shard records the source file's content hash so a
     stale shard can be detected and omitted at load time.
+
+    When ``dirty`` is set, only those files are rewritten (and shards for
+    deleted dirty paths are removed). IDF is recomputed from the full
+    current symbol set so surgical updates stay consistent.
     """
     root = Path(graph.root)
     out_dir = vectors_dir(root)
@@ -139,8 +148,17 @@ def build_vectors(graph: graph_mod.Graph) -> tuple[int, int]:
     by_file: dict[str, list[graph_mod.Symbol]] = {}
     for sym in graph.symbols:
         by_file.setdefault(sym.file, []).append(sym)
-    for rel, syms in by_file.items():
-        shard = hashlib.sha256(rel.encode("utf-8")).hexdigest()[:16]
+    if dirty is not None:
+        # Drop shards for deleted dirty files; rewrite surviving dirty ones.
+        for rel in sorted(set(dirty)):
+            shard_path = out_dir / _shard_name(rel)
+            if rel not in by_file and shard_path.exists():
+                shard_path.unlink()
+        targets = [rel for rel in sorted(set(dirty)) if rel in by_file]
+    else:
+        targets = sorted(by_file)
+    for rel in targets:
+        syms = by_file[rel]
         data = {
             "file": rel,
             "file_sha256": graph.files.get(rel),
@@ -149,7 +167,7 @@ def build_vectors(graph: graph_mod.Graph) -> tuple[int, int]:
                 for sym in syms
             },
         }
-        (out_dir / f"{shard}.json").write_text(
+        (out_dir / _shard_name(rel)).write_text(
             json.dumps(data), encoding="utf-8")
     (out_dir / "_meta.json").write_text(json.dumps({
         "dim": DIM, "idf": idf, "model": MODEL_ID,

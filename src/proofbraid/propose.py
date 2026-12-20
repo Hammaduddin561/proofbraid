@@ -21,6 +21,7 @@ so, when Modal is not configured).
 
 from __future__ import annotations
 
+import ast
 import difflib
 import hashlib
 import re
@@ -74,17 +75,23 @@ _COPY_SKIP_NAMES = {
 }
 
 DIFF_SYSTEM_PROMPT = (
-    "You are a precise coding assistant. You will receive a task, the "
-    "structurally related symbols, and the current contents of their files. "
-    "Rewrite ONLY the files that need to change. Reply with a single JSON "
-    "object: {\"files\": [{\"path\": \"relative/path.py\", \"diff\": "
-    "\"unified diff\"}]}. Each diff must contain exactly one --- a/path "
-    "and +++ b/path header pair, followed by valid @@ hunk headers. "
-    "Context and removed lines must match the current file exactly; "
-    "@@ line numbers may be approximate. Use /dev/null only "
-    "as the old path for a new file; do not delete files. Include no prose "
-    "outside the JSON object."
+    "You are a precise coding assistant. You will receive a task, a "
+    "file→skeleton→span localization (ranked files, signatures, and ±N "
+    "edit windows), and must change ONLY what is needed. Reply with a "
+    "single JSON object. Prefer unified diffs: {\"files\": [{\"path\": "
+    "\"relative/path.py\", \"diff\": \"unified diff\"}]}. Each diff must "
+    "contain exactly one --- a/path and +++ b/path header pair, followed "
+    "by valid @@ hunk headers. Context and removed lines must match the "
+    "current file exactly; @@ line numbers may be approximate. "
+    "Alternatively use SEARCH/REPLACE edits: {\"files\": [{\"path\": "
+    "\"relative/path.py\", \"edits\": [{\"old\": \"exact contiguous lines\", "
+    "\"new\": \"replacement\"}]}]}. Each old string must match exactly once. "
+    "Use /dev/null only as the old path for a new file; do not delete "
+    "files. Include no prose outside the JSON object."
 )
+
+EDIT_WINDOW_RADIUS = 10
+MUTANT_PROBE_DEFAULT = 3
 
 
 def _parse_hunk_body(lines: list[str], start: int
@@ -141,6 +148,92 @@ def _find_hunk_anchor(source: list[str], old_lines: list[str],
     if not hits:
         raise ValueError("hunk context does not match the source")
     raise ValueError("hunk context matches multiple locations")
+
+
+def apply_search_replace(original: str, edits: list) -> str:
+    """Apply sequential exact SEARCH/REPLACE edits (Continue/OpenHands style).
+
+    Each edit is ``{"old"|"search": ..., "new"|"replace": ...}``. Empty old
+    creates a new file (original must be empty). Non-unique or missing
+    matches fail closed. Indent-tolerant retry is allowed only when the
+    normalized match is still unique.
+    """
+    if not isinstance(edits, list) or not edits:
+        raise ValueError("edits must be a non-empty list")
+    text = original
+    for i, raw in enumerate(edits):
+        if not isinstance(raw, dict):
+            raise ValueError(f"edit {i}: must be an object")
+        old = raw.get("old", raw.get("search"))
+        new = raw.get("new", raw.get("replace"))
+        if not isinstance(old, str) or not isinstance(new, str):
+            raise ValueError(f"edit {i}: old/new must be strings")
+        if old == "":
+            if text:
+                raise ValueError(f"edit {i}: empty old requires an empty file")
+            text = new
+            continue
+        count = text.count(old)
+        if count == 1:
+            text = text.replace(old, new, 1)
+            continue
+        if count > 1:
+            raise ValueError(f"edit {i}: search matches {count} locations")
+        # Indent-tolerant unique match (Aider relative whitespace).
+        old_lines = old.splitlines()
+        new_lines = new.splitlines()
+        src_lines = text.splitlines()
+        hits = []
+        for start in range(0, len(src_lines) - len(old_lines) + 1):
+            window = src_lines[start:start + len(old_lines)]
+            if not window:
+                continue
+            # Strip shared leading indent from both sides.
+            def _norm(block: list[str]) -> list[str]:
+                nonempty = [ln for ln in block if ln.strip()]
+                if not nonempty:
+                    return block
+                prefix = min(len(ln) - len(ln.lstrip(" \t")) for ln in nonempty)
+                return [ln[prefix:] if len(ln) >= prefix else ln for ln in block]
+            if _norm(window) == _norm(old_lines):
+                hits.append(start)
+        if len(hits) != 1:
+            hint = _similar_lines_hint(text, old)
+            raise ValueError(
+                f"edit {i}: search does not match uniquely"
+                + (f"; closest:\n{hint}" if hint else ""))
+        start = hits[0]
+        # Preserve the file's indent from the first matched line.
+        matched = src_lines[start:start + len(old_lines)]
+        file_prefix = ""
+        for ln in matched:
+            if ln.strip():
+                file_prefix = ln[:len(ln) - len(ln.lstrip(" \t"))]
+                break
+        rebuilt = []
+        for ln in new_lines:
+            if not ln.strip():
+                rebuilt.append(ln)
+            else:
+                rebuilt.append(file_prefix + ln.lstrip(" \t")
+                               if not ln.startswith(file_prefix) else ln)
+        src_lines[start:start + len(old_lines)] = rebuilt
+        newline = "\r\n" if "\r\n" in text else (
+            "\r" if "\r" in text and "\n" not in text else "\n")
+        text = newline.join(src_lines)
+        if original.endswith(("\n", "\r")) and not text.endswith(("\n", "\r")):
+            text += newline
+    return text
+
+
+def _similar_lines_hint(text: str, needle: str, limit: int = 3) -> str:
+    """Short difflib hint for SEARCH misses (stdlib only)."""
+    needle_lines = [ln for ln in needle.splitlines() if ln.strip()][:4]
+    if not needle_lines:
+        return ""
+    best = difflib.get_close_matches(
+        needle_lines[0], text.splitlines(), n=limit, cutoff=0.6)
+    return "\n".join(best)
 
 
 def apply_unified_diff(original: str, diff: str) -> str:
@@ -313,17 +406,37 @@ def _hashes(root: Path, files: list[str]) -> dict[str, str]:
     return out
 
 
-def build_prompt(task: str, spans: list[graph_mod.Symbol], root: Path) -> str:
-    """Task, budgeted signature map, and bodies for the top-ranked files.
+def build_prompt(task: str, spans: list[graph_mod.Symbol], root: Path,
+                 graph: graph_mod.Graph | None = None,
+                 window_radius: int = EDIT_WINDOW_RADIUS,
+                 full_bodies: bool = False) -> str:
+    """Hierarchical file → skeleton → ±N span packing (Agentless-style).
 
-    Full-file proposals have to return the whole file. A short snippet hides
-    the tail, and the model then deletes code it was never shown. The map
-    (Aider/CCE-style) puts signatures first under a char budget; only the
-    top ``PROMPT_BODY_FILE_LIMIT`` files get full bodies so neighbors stay
-    signature-only.
+    1. Ranked files (from spans + optional file_rank).
+    2. Budgeted signature / skeleton map.
+    3. Edit windows (±radius) around top symbols. When ``full_bodies`` is
+       true (``--full`` mode), dump complete file bodies so the model cannot
+       drop an unseen tail.
     """
-    parts = [f"TASK: {task}\n", "REPO MAP (signatures, importance-ranked):"]
+    parts = [f"TASK: {task}\n"]
     files: list[str] = []
+    for sym in spans:
+        if sym.file not in files:
+            files.append(sym.file)
+    if graph is not None:
+        ranked = graph_mod.file_rank(graph, task, limit=max(8, len(files)))
+        # Prefer retrieval order, then fill from file_rank.
+        ordered = list(files)
+        for rel in ranked:
+            if rel not in ordered:
+                ordered.append(rel)
+        files = ordered
+
+    parts.append("LOCALIZATION (files → skeleton → spans):")
+    parts.append("FILES: " + ", ".join(files[:PROMPT_BODY_FILE_LIMIT + 4]
+                                       or ["(none)"]))
+
+    parts.append("\nREPO MAP (signatures, importance-ranked):")
     map_chars = 0
     for sym in spans:
         sig = graph_mod.signature_line(root, sym)
@@ -332,24 +445,64 @@ def build_prompt(task: str, spans: list[graph_mod.Symbol], root: Path) -> str:
         if map_chars and map_chars + len(line) + 1 > PROMPT_MAP_CHAR_CAP:
             parts.append(
                 f"...[map truncated at {PROMPT_MAP_CHAR_CAP} characters; "
-                "prefer the ranked files below]")
+                "prefer the ranked edit windows below]")
             break
         parts.append(line)
         map_chars += len(line) + 1
-        if sym.file not in files:
-            files.append(sym.file)
+
     body_files = files[:PROMPT_BODY_FILE_LIMIT]
     skipped = files[PROMPT_BODY_FILE_LIMIT:]
-    parts.append(
-        "\nCURRENT FILES (return a complete replacement, or a diff against these bytes):"
-    )
+    if full_bodies:
+        parts.append(
+            "\nCURRENT FILES (return a complete replacement against these bytes):"
+        )
+    else:
+        parts.append(
+            f"\nEDIT WINDOWS (±{window_radius} lines around ranked symbols; "
+            "return a unified diff or SEARCH/REPLACE edits against these bytes):"
+        )
+    shown_spans = [s for s in spans if s.file in body_files]
+    by_file: dict[str, list[graph_mod.Symbol]] = {}
+    for sym in shown_spans:
+        by_file.setdefault(sym.file, []).append(sym)
     for rel in body_files:
-        parts.append(f"\n--- {rel} ---\n{_file_for_prompt(root / rel)}")
+        syms = by_file.get(rel) or []
+        path = root / rel
+        try:
+            n_lines = len(path.read_text(encoding="utf-8",
+                                         errors="replace").splitlines())
+        except OSError:
+            n_lines = 0
+        if full_bodies or (not syms) or (n_lines and n_lines <= window_radius * 4):
+            parts.append(f"\n--- {rel} ---\n{_file_for_prompt(path)}")
+            continue
+        coverage = 0
+        windows = []
+        for sym in syms[:4]:
+            start, end, text = graph_mod.span_window(
+                root, sym, radius=window_radius)
+            coverage += max(0, end - start + 1)
+            windows.append((sym, start, end, text))
+        if n_lines and coverage >= max(n_lines * 0.8, n_lines - 5):
+            parts.append(f"\n--- {rel} ---\n{_file_for_prompt(path)}")
+            continue
+        parts.append(f"\n--- {rel} ---")
+        for sym, start, end, text in windows:
+            if len(text) > PROMPT_FILE_CHAR_CAP:
+                text = text[:PROMPT_FILE_CHAR_CAP] + "\n...[truncated]"
+            parts.append(
+                f"# span {sym.kind} {sym.name} lines {start}-{end}\n{text}"
+            )
     if skipped:
         parts.append(
             "\nSIGNATURE-ONLY (no body; edit only if the map is enough, "
             "else keep unchanged): " + ", ".join(skipped)
         )
+        if graph is not None:
+            for rel in skipped[:3]:
+                skel = graph_mod.skeleton_for_file(root, graph, rel)
+                if skel:
+                    parts.append(f"  {rel}: " + " | ".join(skel[:6]))
     return "\n".join(parts)
 
 
@@ -361,9 +514,12 @@ def retrieve_for_task(root: Path, task: str,
     graph = graph or graph_mod.load_graph(root) or graph_mod.index_repo(root)
     stale = graph_mod.stale_files(graph, root)
     if stale:
-        graph = graph_mod.index_repo(root)
+        graph, changed = graph_mod.reindex_dirty(graph, root, stale)
         graph_mod.save_graph(graph)
-        _refresh_vectors(graph)
+        try:
+            vectors_mod.build_vectors(graph, dirty=changed)
+        except Exception:
+            _refresh_vectors(graph)
     try:
         spans, report = vectors_mod.retrieve_hybrid_report(graph, task, root)
     except Exception:
@@ -374,22 +530,26 @@ def retrieve_for_task(root: Path, task: str,
     if spans and report.get("total", 0) == 0:
         report = graph_mod.explain_retrieval(
             graph, task, spans, mode=report.get("mode", "lexical"))
+    report["files"] = graph_mod.file_rank(graph, task)
     return graph, spans, report
 
 
 def run_propose(root: Path, task: str, apply: bool = False,
                 provider: str = "meta", sandbox: str = "local",
-                diff: bool = True, retry: int = 1) -> dict:
+                diff: bool = True, retry: int = 1,
+                mutant_probe: int = 0,
+                allow_empty_oracle: bool = False) -> dict:
     """Run one propose cycle with up to `retry` attempts (clamped to 1..5).
 
     Diff mode is the default (Agentless/Aider). Pass ``diff=False`` for
-    full-file JSON. Returns a report dict; never raises for proposal
-    failures — failures are reported, so the CLI can print them.
+    full-file JSON. SEARCH/REPLACE ``edits`` are auto-detected per file.
+    Returns a report dict; never raises for proposal failures — failures
+    are reported, so the CLI can print them.
     """
     retry = max(1, min(int(retry), MAX_RETRY))
     root = root.resolve()
     graph, spans, retrieval = retrieve_for_task(root, task)
-    prompt = build_prompt(task, spans, root)
+    prompt = build_prompt(task, spans, root, graph=graph, full_bodies=not diff)
     mode = "diff" if diff else "full"
     system = DIFF_SYSTEM_PROMPT if diff else SYSTEM_PROMPT
 
@@ -436,7 +596,7 @@ def run_propose(root: Path, task: str, apply: bool = False,
             try:
                 proposal = providers.chat_json(
                     provider_used, system,
-                    build_retry_prompt(prompt, last_error, diff, graph))
+                    build_retry_prompt(prompt, last_error, diff, graph, root))
             except providers.ProviderError as exc:
                 report = {"ok": False, "error": str(exc), **base, "usage": usage}
                 log.append({"attempt": number, "ok": False,
@@ -444,8 +604,12 @@ def run_propose(root: Path, task: str, apply: bool = False,
                 continue
             usage = dict(providers.LAST_USAGE)
         files = proposal.get("files", []) if isinstance(proposal, dict) else []
-        report = _attempt(root, task, files, diff, sandbox, apply,
-                          {**base, "usage": usage}, number, graph)
+        report = _attempt(
+            root, task, files, diff, sandbox, apply,
+            {**base, "usage": usage}, number, graph,
+            mutant_probe=mutant_probe,
+            allow_empty_oracle=allow_empty_oracle,
+        )
         if report["ok"]:
             log.append({"attempt": number, "ok": True})
             break
@@ -474,22 +638,29 @@ def run_propose(root: Path, task: str, apply: bool = False,
 
 
 def build_retry_prompt(prompt: str, error: str, diff: bool,
-                       graph: graph_mod.Graph) -> str:
+                       graph: graph_mod.Graph,
+                       root: Path | None = None) -> str:
     """Ask for a corrected proposal without resending the rejected JSON.
 
     The original prompt still carries the current files. The follow-up adds
-    the symbol the verifier named, its callers and callees, and the verifier
-    output. The rejected file body is not repeated.
+    the symbol the verifier named, its callers and callees, symbol-scoped
+    SA snippets around lint/traceback locations, and the verifier output.
+    The rejected file body is not repeated.
     """
-    kind = "unified diffs" if diff else "full file contents"
+    kind = ("unified diffs or SEARCH/REPLACE edits" if diff
+            else "full file contents")
     context = graph_mod.failure_context(graph, error)
+    scoped = ""
+    if root is not None:
+        scoped = graph_mod.symbol_scoped_diagnostics(graph, root, error)
+    extra = f"\n{scoped}\n" if scoped else "\n"
     return (
         f"{prompt}\n\nTHE PREVIOUS PROPOSAL FAILED VERIFICATION.\n"
-        f"{context}\n\n"
+        f"{context}{extra}"
         f"VERIFICATION OUTPUT:\n{error[:RETRY_ERROR_LIMIT]}\n\n"
         f"Fix the reported problem and return a corrected proposal as "
-        f"{kind}, in exactly the same JSON format as before. Any diff must "
-        f"apply to the ORIGINAL repository files shown above."
+        f"{kind}, in exactly the same JSON format as before. Any diff or "
+        f"edit must apply to the ORIGINAL repository files shown above."
     )
 
 
@@ -570,9 +741,220 @@ def _oracle_quarantine_rels(real_root: Path, changed: list[str],
     return sorted(rels)
 
 
+def _entry_format(entry: dict) -> str:
+    """Detect per-file edit format: diff | edits | content."""
+    if isinstance(entry.get("edits"), list):
+        return "edits"
+    if isinstance(entry.get("diff"), str):
+        return "diff"
+    if isinstance(entry.get("content"), str):
+        return "content"
+    return "unknown"
+
+
+def _apply_entry(original: str, entry: dict, prefer_diff: bool) -> str:
+    """Materialize one file entry into new contents."""
+    kind = _entry_format(entry)
+    if kind == "edits":
+        return apply_search_replace(original, entry["edits"])
+    if kind == "diff":
+        return apply_unified_diff(original, entry["diff"])
+    if kind == "content":
+        if prefer_diff:
+            raise ValueError(
+                "full content entry in diff mode; use diff or edits")
+        return entry["content"]
+    raise ValueError("entry needs diff, edits, or content")
+
+
+def _count_collected_tests(root: Path) -> int:
+    """Cheap count of unittest/pytest-style test functions in the tree."""
+    total = 0
+    for path in graph_mod.iter_python_files(root):
+        rel = path.relative_to(root).as_posix()
+        if not graph_mod.is_test_rel(rel):
+            continue
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, SyntaxError, ValueError):
+            continue
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name.startswith("test_"):
+                total += 1
+            elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+                for item in node.body:
+                    if (isinstance(item, ast.FunctionDef)
+                            and item.name.startswith("test_")):
+                        total += 1
+    return total
+
+
+def _mutant_probe(tmp_path: Path, root: Path, changed: list[str],
+                  graph: graph_mod.Graph, n: int,
+                  sandbox: str, apply: bool) -> dict:
+    """Apply cheap AST mutants to changed production files; count kills.
+
+    Soft signal only: returns ``{probed, killed, rate}``. Never invents
+    assertions. Mutants: flip Compare ops and ±1 on small int constants.
+    """
+    import copy
+
+    prod = [rel for rel in changed
+            if rel.endswith(".py") and not graph_mod.is_test_rel(rel)]
+    if n <= 0 or not prod:
+        return {"probed": 0, "killed": 0, "rate": None}
+    probed = 0
+    killed = 0
+    for rel in prod:
+        if probed >= n:
+            break
+        path = contained_path(tmp_path, rel)
+        if path is None or not path.is_file():
+            continue
+        original = path.read_text(encoding="utf-8", errors="replace")
+        try:
+            tree = ast.parse(original)
+        except SyntaxError:
+            continue
+        mutants: list[ast.AST] = []
+
+        class FlipCompare(ast.NodeTransformer):
+            changed = False
+
+            def visit_Compare(self, node):  # noqa: N802
+                self.generic_visit(node)
+                if self.changed or not node.ops:
+                    return node
+                swap = {
+                    ast.Eq: ast.NotEq, ast.NotEq: ast.Eq,
+                    ast.Lt: ast.GtE, ast.LtE: ast.Gt,
+                    ast.Gt: ast.LtE, ast.GtE: ast.Lt,
+                }
+                op_t = type(node.ops[0])
+                if op_t not in swap:
+                    return node
+                self.changed = True
+                node = copy.deepcopy(node)
+                node.ops[0] = swap[op_t]()
+                return node
+
+        class FlipAddSub(ast.NodeTransformer):
+            changed = False
+
+            def visit_BinOp(self, node):  # noqa: N802
+                self.generic_visit(node)
+                if self.changed:
+                    return node
+                if isinstance(node.op, ast.Add):
+                    self.changed = True
+                    node = copy.deepcopy(node)
+                    node.op = ast.Sub()
+                    return node
+                if isinstance(node.op, ast.Sub):
+                    self.changed = True
+                    node = copy.deepcopy(node)
+                    node.op = ast.Add()
+                    return node
+                return node
+
+        class PlusOne(ast.NodeTransformer):
+            changed = False
+
+            def visit_Constant(self, node):  # noqa: N802
+                if self.changed:
+                    return node
+                if isinstance(node.value, int) and abs(node.value) < 100:
+                    self.changed = True
+                    return ast.copy_location(
+                        ast.Constant(node.value + 1), node)
+                return node
+
+        for transformer in (FlipAddSub(), FlipCompare(), PlusOne()):
+            mutant_tree = transformer.visit(copy.deepcopy(tree))
+            if getattr(transformer, "changed", False):
+                mutants.append(mutant_tree)
+        for mutant in mutants:
+            if probed >= n:
+                break
+            try:
+                text = ast.unparse(mutant) + "\n"
+            except Exception:
+                continue
+            if text == original:
+                continue
+            path.write_text(text, encoding="utf-8")
+            probed += 1
+            try:
+                failures, _via = sandbox_mod.verify_in_sandbox(
+                    tmp_path, sandbox="local", lint_paths=[rel], apply=False)
+            except (FileNotFoundError, RuntimeError, ValueError):
+                failures = ["sandbox error"]
+            if failures:
+                killed += 1
+            path.write_text(original, encoding="utf-8")
+    rate = (killed / probed) if probed else None
+    return {"probed": probed, "killed": killed, "rate": rate}
+
+
+def apply_verified_hypothesis(root: Path, hypothesis_id: str) -> dict:
+    """Apply a previously verified hypothesis's stored diff to the real repo.
+
+    Used by MCP ``apply_verified_change`` so dry-run propose and apply are
+    separate tools (one risk level each).
+    """
+    root = root.resolve()
+    hyps = store.load_hypotheses(root)
+    hyp = next((h for h in hyps if h.id == hypothesis_id), None)
+    if hyp is None:
+        return {"ok": False, "error": f"unknown hypothesis {hypothesis_id!r}"}
+    if not hyp.verified:
+        return {"ok": False,
+                "error": f"hypothesis {hypothesis_id!r} is not verified"}
+    if not hyp.diff:
+        return {"ok": False,
+                "error": f"hypothesis {hypothesis_id!r} has no stored diff"}
+    # Split the combined unified diff back into per-file chunks.
+    chunks: dict[str, list[str]] = {}
+    current: str | None = None
+    for line in hyp.diff.splitlines(keepends=True):
+        if line.startswith("--- a/") or line.startswith("--- "):
+            path_part = line[4:].split("\t", 1)[0].strip()
+            if path_part.startswith("a/"):
+                path_part = path_part[2:]
+            current = path_part
+            chunks.setdefault(current, []).append(line)
+        elif current is not None:
+            chunks[current].append(line)
+    written = []
+    try:
+        for rel, lines in chunks.items():
+            if _real_path_blocked(root, rel):
+                return {"ok": False, "error": f"unsafe path in hypothesis: {rel}",
+                        "hypothesis": hypothesis_id}
+            dest = contained_path(root, rel)
+            if dest is None:
+                return {"ok": False, "error": f"unsafe path in hypothesis: {rel}",
+                        "hypothesis": hypothesis_id}
+            original = dest.read_text(encoding="utf-8") if dest.is_file() else ""
+            updated = apply_unified_diff(original, "".join(lines))
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(updated, encoding="utf-8")
+            written.append(rel)
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "error": f"could not apply hypothesis: {exc}",
+                "hypothesis": hypothesis_id, "files": written}
+    graph_mod.save_graph(graph_mod.index_repo(root))
+    refreshed = graph_mod.load_graph(root)
+    if refreshed is not None:
+        _refresh_vectors(refreshed)
+    return {"ok": True, "applied": True, "hypothesis": hypothesis_id,
+            "files": written}
+
+
 def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
              apply: bool, base: dict, attempt: int,
-             graph: graph_mod.Graph) -> dict:
+             graph: graph_mod.Graph, mutant_probe: int = 0,
+             allow_empty_oracle: bool = False) -> dict:
     """Stage one proposal in a fresh temp copy and verify it. Records and
     applies only on a verified pass; failures are left to the caller."""
     provider_used = base["provider"]
@@ -599,67 +981,45 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
         tmp_path = Path(tmp) / "repo"
         shutil.copytree(root, tmp_path, ignore=_copy_ignore)
         changed = []
-        if diff:
-            new_contents = {}
-            for entry in files:
-                rel = entry.get("path", "") if isinstance(entry, dict) else ""
-                label = rel if isinstance(rel, str) and rel else "<unknown>"
-                if not isinstance(entry, dict) or _real_path_blocked(root, rel):
-                    return {"ok": False,
-                            "error": f"malformed diff for {label}: unsafe file path",
-                            "provider": provider_used, "provider_attempts": attempts,
-                            "usage": usage, "mode": mode}
-                if rel in new_contents:
-                    return {"ok": False,
-                            "error": f"malformed diff for {rel}: duplicate file entry",
-                            "provider": provider_used, "provider_attempts": attempts,
-                            "usage": usage, "mode": mode}
-                diff_text = entry.get("diff")
-                target = tmp_path / rel
-                try:
-                    original = target.read_bytes().decode("utf-8") if target.exists() else ""
-                    new_contents[rel] = apply_unified_diff(original, diff_text)
-                except (OSError, UnicodeError, ValueError) as exc:
-                    return {"ok": False,
-                            "error": f"malformed diff for {rel}: {exc}",
-                            "provider": provider_used, "provider_attempts": attempts,
-                            "usage": usage, "mode": mode}
-            for rel, content in new_contents.items():
-                try:
-                    _write_inside(tmp_path, rel, content.encode("utf-8"))
-                except (OSError, ValueError) as exc:
-                    return {"ok": False,
-                            "error": f"malformed diff for {rel}: {exc}",
-                            "provider": provider_used, "provider_attempts": attempts,
-                            "usage": usage, "mode": mode}
-                changed.append(rel)
-        else:
-            new_contents = {}
-            for entry in files:
-                if not isinstance(entry, dict):
-                    return {"ok": False,
-                            "error": f"unsafe or empty file entry: {entry!r}",
-                            "provider": provider_used, "mode": mode}
-                rel = entry.get("path", "")
-                content = entry.get("content")
-                if not isinstance(content, str) or _real_path_blocked(root, rel):
-                    shown = rel if isinstance(rel, str) else entry
-                    return {"ok": False,
-                            "error": f"unsafe or empty file entry: {shown!r}",
-                            "provider": provider_used, "mode": mode}
-                if rel in new_contents:
-                    return {"ok": False,
-                            "error": f"duplicate file entry: {rel!r}",
-                            "provider": provider_used, "mode": mode}
-                new_contents[rel] = content
-            for rel, content in new_contents.items():
-                try:
-                    _write_inside(tmp_path, rel, content.encode("utf-8"))
-                except (OSError, ValueError) as exc:
-                    return {"ok": False,
-                            "error": f"unsafe or empty file entry: {rel!r} ({exc})",
-                            "provider": provider_used, "mode": mode}
-                changed.append(rel)
+        new_contents: dict[str, str] = {}
+        for entry in files:
+            rel = entry.get("path", "") if isinstance(entry, dict) else ""
+            label = rel if isinstance(rel, str) and rel else "<unknown>"
+            kind = _entry_format(entry) if isinstance(entry, dict) else "unknown"
+            err_prefix = {
+                "diff": "malformed diff",
+                "edits": "malformed edits",
+                "content": "unsafe or empty file entry",
+            }.get(kind, "malformed proposal")
+            if not isinstance(entry, dict) or _real_path_blocked(root, rel):
+                return {"ok": False,
+                        "error": f"{err_prefix} for {label}: unsafe file path",
+                        "provider": provider_used, "provider_attempts": attempts,
+                        "usage": usage, "mode": mode}
+            if rel in new_contents:
+                return {"ok": False,
+                        "error": f"{err_prefix} for {rel}: duplicate file entry",
+                        "provider": provider_used, "provider_attempts": attempts,
+                        "usage": usage, "mode": mode}
+            target = tmp_path / rel
+            try:
+                original = (target.read_bytes().decode("utf-8")
+                            if target.exists() else "")
+                new_contents[rel] = _apply_entry(original, entry, prefer_diff=diff)
+            except (OSError, UnicodeError, ValueError) as exc:
+                return {"ok": False,
+                        "error": f"{err_prefix} for {rel}: {exc}",
+                        "provider": provider_used, "provider_attempts": attempts,
+                        "usage": usage, "mode": mode}
+        for rel, content in new_contents.items():
+            try:
+                _write_inside(tmp_path, rel, content.encode("utf-8"))
+            except (OSError, ValueError) as exc:
+                return {"ok": False,
+                        "error": f"malformed proposal for {rel}: {exc}",
+                        "provider": provider_used, "provider_attempts": attempts,
+                        "usage": usage, "mode": mode}
+            changed.append(rel)
         diff_text = _unified_diff(root, new_contents)
         content_hashes = _content_hashes(new_contents)
         unresolved = graph_mod.unresolved_references(root, graph, new_contents)
@@ -670,12 +1030,16 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
                     "mode": mode, "_hashes": content_hashes,
                     "_diff": diff_text, "_oracle": "unresolved_references"}
 
-        def _checked(sandbox_name: str):
-            if sandbox_name == "modal":
-                return sandbox_mod.verify_in_sandbox(tmp_path, lint_paths=changed)
-            if sandbox_name == "local":
-                return verify.verify_repo(tmp_path, lint_paths=changed), "local"
-            return None
+        def _checked():
+            try:
+                return sandbox_mod.verify_in_sandbox(
+                    tmp_path, sandbox=sandbox, lint_paths=changed, apply=apply)
+            except FileNotFoundError as exc:
+                return None, str(exc)
+            except RuntimeError as exc:
+                return None, str(exc)
+            except ValueError as exc:
+                return None, str(exc)
 
         def _rejected(failures: list[str], via: str, oracle_name: str) -> dict:
             return {"ok": False, "verified": False, "files": changed,
@@ -686,16 +1050,12 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
 
         test_rels = [rel for rel in changed if graph_mod.is_test_rel(rel)]
         prod_rels = [rel for rel in changed if rel not in test_rels]
-        # Production edits are judged by the tests/hooks that already existed.
-        # When any production file changes, every pre-existing oracle path is
-        # reset (not only proposal-touched ones). Model-written tests are put
-        # back only after that run passes, and cannot overrule the baseline.
         quarantine_rels = _oracle_quarantine_rels(root, changed, prod_rels)
         if prod_rels and quarantine_rels:
             _quarantine_tests(root, tmp_path, quarantine_rels)
-        checked = _checked(sandbox)
-        if checked is None:
-            return {"ok": False, "error": f"unknown sandbox {sandbox!r}",
+        checked = _checked()
+        if checked[0] is None:
+            return {"ok": False, "error": checked[1],
                     "provider": provider_used, "mode": mode, "_fatal": True}
         failures, via = checked
         if failures:
@@ -713,9 +1073,9 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
                         "provider": provider_used, "mode": mode,
                         "files": changed, "_hashes": content_hashes,
                         "_diff": diff_text, "_oracle": "model_tests"}
-            checked = _checked(sandbox)
-            if checked is None:
-                return {"ok": False, "error": f"unknown sandbox {sandbox!r}",
+            checked = _checked()
+            if checked[0] is None:
+                return {"ok": False, "error": checked[1],
                         "provider": provider_used, "mode": mode, "_fatal": True}
             failures, via = checked
             if failures:
@@ -732,6 +1092,23 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
             oracle_name = "pre_existing_tests"
         else:
             oracle_name = "compile_lint"
+
+        # Vacuous-suite gate: refuse --apply when no tests decide acceptance.
+        test_count = _count_collected_tests(tmp_path)
+        if (apply and prod_rels and oracle_name.startswith("compile_lint")
+                and test_count == 0 and not allow_empty_oracle):
+            return {"ok": False, "verified": True, "applied": False,
+                    "error": "vacuous oracle: no pre-existing tests collected; "
+                             "refuse --apply (pass --allow-empty-oracle to override)",
+                    "files": changed, "provider": provider_used,
+                    "provider_attempts": attempts, "usage": usage, "mode": mode,
+                    "verified_via": via, "_hashes": content_hashes,
+                    "_diff": diff_text, "_oracle": "vacuous_suite",
+                    "_fatal": True}
+
+        mutant_report = _mutant_probe(
+            tmp_path, root, changed, graph, mutant_probe, sandbox, apply)
+
         staged: list[tuple[Path, Path]] = []
         if apply:
             for rel in changed:
@@ -761,12 +1138,20 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
                         "files": changed, "hypothesis": hyp.id,
                         "provider": provider_used, "provider_attempts": attempts,
                         "usage": usage, "mode": mode}
-            graph_mod.save_graph(graph_mod.index_repo(root))
-            refreshed = graph_mod.load_graph(root)
-            if refreshed is not None:
-                _refresh_vectors(refreshed)
-        return {"ok": True, "verified": True, "files": changed,
-                "hypothesis": hyp.id, "applied": apply, "oracle": oracle_name,
-                "provider": provider_used, "verified_via": via,
-                "aux_summary": aux_mod.summarize_hypothesis(task, changed),
-                "provider_attempts": attempts, "usage": usage, "mode": mode}
+            # Surgical reindex of changed paths after apply.
+            live = graph_mod.load_graph(root) or graph_mod.index_repo(root)
+            live, _ = graph_mod.reindex_dirty(live, root, changed)
+            graph_mod.save_graph(live)
+            _refresh_vectors(live)
+        result = {"ok": True, "verified": True, "files": changed,
+                  "hypothesis": hyp.id, "applied": apply, "oracle": oracle_name,
+                  "provider": provider_used, "verified_via": via,
+                  "aux_summary": aux_mod.summarize_hypothesis(task, changed),
+                  "provider_attempts": attempts, "usage": usage, "mode": mode}
+        if mutant_probe:
+            result["mutant_probe"] = mutant_report
+            if (mutant_report.get("probed", 0) > 0
+                    and mutant_report.get("killed", 0) == 0):
+                result["mutant_warning"] = (
+                    "0 of N cheap AST mutants were killed by the suite")
+        return result

@@ -74,6 +74,8 @@ def _cmd_propose(args) -> int:
         Path(args.repo), args.task, apply=args.apply,
         provider=args.provider, sandbox=args.sandbox, diff=diff,
         retry=args.retry,
+        mutant_probe=getattr(args, "mutant_probe", 0) or 0,
+        allow_empty_oracle=getattr(args, "allow_empty_oracle", False),
     )
     print(json.dumps(report, indent=2))
     return 0 if report.get("ok") else 1
@@ -180,9 +182,16 @@ def build_parser() -> argparse.ArgumentParser:
                         "fireworks=aux-capable, custom=any OpenAI compatible "
                         "endpoint from PROOFBRAID_BASE_URL/API_KEY/MODEL, "
                         "all=cascade meta, baseten, fireworks")
-    p.add_argument("--sandbox", default="local", choices=["local", "modal"],
-                   help="modal runs verification in a Modal sandbox, "
-                        "falling back to local when unconfigured")
+    p.add_argument("--sandbox", default="local",
+                   choices=["local", "bwrap", "modal"],
+                   help="local (default), bwrap (fail-closed if missing), "
+                        "or modal (fail-closed on --apply when unconfigured)")
+    p.add_argument("--mutant-probe", type=int, default=0, metavar="N",
+                   help="after a green verify, probe N cheap AST mutants "
+                        "on changed production files (0=off)")
+    p.add_argument("--allow-empty-oracle", action="store_true",
+                   help="allow --apply when no pre-existing tests exist "
+                        "(default: refuse vacuous compile_lint applies)")
     p.set_defaults(func=_cmd_propose)
 
     p = sub.add_parser("retrieve",

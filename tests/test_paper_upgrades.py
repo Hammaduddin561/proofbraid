@@ -42,11 +42,9 @@ class TestSignatureMap(unittest.TestCase):
         prompt = propose_mod.build_prompt("fix add", spans, SAMPLE)
         self.assertIn("REPO MAP (signatures, importance-ranked):", prompt)
         self.assertIn("def add(a, b):", prompt)
-        self.assertIn("CURRENT FILES", prompt)
-        self.assertLess(
-            prompt.index("REPO MAP"),
-            prompt.index("CURRENT FILES"),
-        )
+        body = "EDIT WINDOWS" if "EDIT WINDOWS" in prompt else "CURRENT FILES"
+        self.assertIn(body, prompt)
+        self.assertLess(prompt.index("REPO MAP"), prompt.index(body))
 
 
 class TestRetrieveCommand(unittest.TestCase):

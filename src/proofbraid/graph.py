@@ -446,6 +446,147 @@ def stale_files(graph: Graph, root: Path) -> list[str]:
     return stale
 
 
+def reindex_dirty(graph: Graph, root: Path,
+                  dirty: list[str] | None = None) -> tuple[Graph, list[str]]:
+    """Surgically reparse dirty files instead of a full-repo rebuild.
+
+    Keeps symbols/imports for unchanged paths. For each dirty path: drop old
+    symbols and imports, re-index if the file still exists, or remove the
+    entry if it was deleted. Returns ``(graph, changed_rels)``.
+    """
+    root = root.resolve()
+    changed = list(dirty) if dirty is not None else stale_files(graph, root)
+    if not changed:
+        return graph, []
+    drop = set(changed)
+    graph.symbols = [s for s in graph.symbols if s.file not in drop]
+    for rel in drop:
+        graph.files.pop(rel, None)
+        graph.imports.pop(rel, None)
+        graph.git_revs.pop(rel, None)
+    for rel in sorted(drop):
+        path = root / rel
+        if not path.is_file() or path.is_symlink() or not rel.endswith(".py"):
+            continue
+        if any(part in IGNORE_DIRS for part in Path(rel).parts):
+            continue
+        graph.files[rel] = _sha256(path)
+        symbols, imports = _index_python_file(path, rel)
+        graph.symbols.extend(symbols)
+        graph.imports[rel] = imports
+    head, revs = _git_revs(root, sorted(graph.files))
+    graph.git_head = head
+    # Merge fresh revs for dirty paths; keep others when git still reports them.
+    if revs:
+        graph.git_revs.update(revs)
+    graph.root = str(root)
+    return graph, sorted(drop)
+
+
+def file_rank(graph: Graph, task: str, limit: int = 8) -> list[str]:
+    """Rank files for the Agentless-style file → skeleton → span cascade.
+
+    Combines lexical symbol hits with path-token matches from the task.
+    Content-conditioned (PathSwap): path tokens alone never dominate.
+    """
+    words = _task_words(task)
+    scores: dict[str, float] = {}
+    for sym in lexical_ranked(graph, task):
+        scores[sym.file] = scores.get(sym.file, 0.0) + 3.0
+    for rel in graph.files:
+        path_l = rel.lower()
+        for w in words:
+            if w in path_l:
+                scores[rel] = scores.get(rel, 0.0) + 1.0
+    ranked = sorted(scores, key=lambda rel: (-scores[rel], rel))
+    if not ranked:
+        # Fall back to files that hold the most symbols.
+        counts: dict[str, int] = {}
+        for sym in graph.symbols:
+            counts[sym.file] = counts.get(sym.file, 0) + 1
+        ranked = sorted(counts, key=lambda rel: (-counts[rel], rel))
+    return ranked[:limit]
+
+
+def skeleton_for_file(root: Path, graph: Graph, rel: str) -> list[str]:
+    """AST skeleton lines (headers only) for one file — Agentless stage 2."""
+    lines = []
+    for sym in sorted(
+            (s for s in graph.symbols if s.file == rel),
+            key=lambda s: (s.line, s.name)):
+        lines.append(f"{sym.line}: {signature_line(root, sym)}")
+    return lines
+
+
+def span_window(root: Path, sym: Symbol, radius: int = 10
+                ) -> tuple[int, int, str]:
+    """Return ``(start_line, end_line, text)`` for ``sym`` expanded by ±radius.
+
+    Line numbers are 1-based inclusive. Used for Agentless-style edit windows.
+    """
+    path = Path(root) / sym.file
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return sym.line, sym.line, ""
+    start = max(1, sym.line - radius)
+    end = min(len(lines), max(sym.end_line or sym.line, sym.line) + radius)
+    text = "\n".join(lines[start - 1:end])
+    return start, end, text
+
+
+def diagnose_locations(error: str) -> list[tuple[str, int]]:
+    """Parse ``path:line`` / traceback locations from verifier or lint output."""
+    hits: list[tuple[str, int]] = []
+    seen: set[tuple[str, int]] = set()
+    for pattern in (_FILE_LINE, _PY_LINE):
+        for match in pattern.finditer(error):
+            rel = match.group(1).replace("\\", "/")
+            line = int(match.group(2))
+            key = (rel, line)
+            if key in seen:
+                continue
+            seen.add(key)
+            hits.append(key)
+    return hits
+
+
+def symbol_scoped_diagnostics(graph: Graph, root: Path, error: str,
+                              limit: int = 4) -> str:
+    """Aider-shaped SA feedback: enclose each diagnostic in its AST symbol.
+
+    Attaches a short snippet around the failing line so retries see structure,
+    not bare line numbers.
+    """
+    locations = diagnose_locations(error)
+    if not locations:
+        return ""
+    files = {sym.file for sym in graph.symbols}
+    parts = ["SYMBOL-SCOPED DIAGNOSTICS:"]
+    used = 0
+    for mentioned, line in locations:
+        matches = _match_files(files, mentioned)
+        if not matches:
+            # Still try relative path as-is for lint on changed files.
+            matches = [mentioned] if mentioned.endswith(".py") else []
+        for rel in matches[:1]:
+            sym = symbol_covering(graph, rel, line)
+            if sym is None:
+                parts.append(f"- {rel}:{line} (no enclosing symbol)")
+                used += 1
+            else:
+                start, end, text = span_window(root, sym, radius=3)
+                snippet = text if len(text) <= 600 else text[:600] + "\n..."
+                parts.append(
+                    f"- {sym.kind} {sym.name} in {rel}:{line} "
+                    f"(window {start}-{end}):\n{snippet}"
+                )
+                used += 1
+            if used >= limit:
+                return "\n".join(parts)
+    return "\n".join(parts) if used else ""
+
+
 _FILE_LINE = re.compile(r"""File ["']([^"']+\.py)["'], line (\d+)""")
 _PY_LINE = re.compile(r"""((?:[\w.-]+/)*[\w.-]+\.py):(\d+)""")
 _BUILTINS = set(dir(builtins))

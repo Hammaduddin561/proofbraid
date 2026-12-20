@@ -4,6 +4,9 @@ Speaks JSON-RPC 2.0 over stdio, one JSON message per line. Only the
 minimal MCP surface is implemented: ``initialize``, ``tools/list`` and
 ``tools/call``. Every tool calls the existing module functions directly.
 Stdout carries JSON-RPC only; anything else printed goes to stderr.
+
+Risk split: ``propose_change`` is dry-run only; ``apply_verified_change``
+is the destructive apply path (one risk level per tool).
 """
 
 from __future__ import annotations
@@ -23,58 +26,134 @@ PROTOCOL_VERSION = "2024-11-05"
 GRAPH_LIMIT = 200
 
 
-def _repo(args: dict) -> Path:
-    return Path(args["repo_path"])
+def _tool_error(message: str) -> tuple[dict, bool]:
+    """Return a tool-level error payload (isError), not a protocol -32602."""
+    return {"ok": False, "error": message}, True
 
 
-def _index_repository(args: dict) -> dict:
-    graph = graph_mod.index_repo(_repo(args))
+def _repo(args: dict) -> Path | None:
+    raw = args.get("repo_path")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    return Path(raw)
+
+
+def _index_repository(args: dict) -> tuple[dict, bool]:
+    repo = _repo(args)
+    if repo is None:
+        return _tool_error(
+            "Missing required argument repo_path. "
+            "Pass an absolute path to the git checkout.")
+    graph = graph_mod.index_repo(repo)
     graph_mod.save_graph(graph)
     propose_mod._refresh_vectors(graph)
-    return {"files_indexed": len(graph.files), "symbols": len(graph.symbols)}
+    return {"files_indexed": len(graph.files), "symbols": len(graph.symbols)}, False
 
 
-def _get_graph(args: dict) -> dict:
+def _get_graph(args: dict) -> tuple[dict, bool]:
     repo = _repo(args)
+    if repo is None:
+        return _tool_error(
+            "Missing required argument repo_path. "
+            "Pass an absolute path to the git checkout.")
     graph = graph_mod.load_graph(repo) or graph_mod.index_repo(repo)
-    symbols = [{"name": s.name, "kind": s.kind, "file": s.file,
-                "line": s.line, "calls": s.calls}
-               for s in graph.symbols[:GRAPH_LIMIT]]
-    result = {"symbols": symbols, "total_symbols": len(graph.symbols)}
-    if len(graph.symbols) > GRAPH_LIMIT:
-        result["note"] = f"truncated to the first {GRAPH_LIMIT} symbols"
-    return result
+    query = args.get("query")
+    symbols = graph.symbols
+    if isinstance(query, str) and query.strip():
+        ranked = graph_mod.lexical_ranked(graph, query)
+        symbols = ranked or symbols
+    limit = GRAPH_LIMIT
+    raw_limit = args.get("limit")
+    if isinstance(raw_limit, int) and raw_limit > 0:
+        limit = min(raw_limit, GRAPH_LIMIT)
+    sliced = symbols[:limit]
+    payload = {
+        "symbols": [{"name": s.name, "kind": s.kind, "file": s.file,
+                     "line": s.line, "calls": s.calls} for s in sliced],
+        "total_symbols": len(graph.symbols),
+        "returned": len(sliced),
+        "has_more": len(symbols) > limit,
+    }
+    if payload["has_more"]:
+        payload["note"] = (
+            f"truncated to {limit} symbols; narrow with query= or raise limit"
+        )
+    return payload, False
 
 
-def _verify_repo(args: dict) -> dict:
-    failures = verify.verify_repo(_repo(args))
+def _verify_repo(args: dict) -> tuple[dict, bool]:
+    repo = _repo(args)
+    if repo is None:
+        return _tool_error(
+            "Missing required argument repo_path. "
+            "Pass an absolute path to the git checkout.")
+    failures = verify.verify_repo(repo)
     return {"ok": not failures, "result": "fail" if failures else "pass",
-            "failures": failures}
+            "failures": failures}, bool(failures)
 
 
-def _propose_change(args: dict) -> dict:
-    # run_propose only applies after a verified pass, exactly like the CLI.
-    # Diff mode is the default; full=true or diff=false opts out.
+def _propose_change(args: dict) -> tuple[dict, bool]:
+    """Dry-run propose only. ``apply`` is ignored with a warning."""
+    repo = _repo(args)
+    if repo is None:
+        return _tool_error(
+            "Missing required argument repo_path. "
+            "Pass an absolute path to the git checkout.")
+    task = args.get("task")
+    if not isinstance(task, str) or not task.strip():
+        return _tool_error(
+            "Missing required argument task. Describe the change to propose.")
     try:
         retry = int(args.get("retry", 1))
-    except (TypeError, ValueError) as exc:
-        raise ValueError("retry must be an integer") from exc
+    except (TypeError, ValueError):
+        return _tool_error("retry must be an integer between 1 and 5.")
     if args.get("full") is True:
         diff = False
     elif "diff" in args:
         diff = args.get("diff") is True
     else:
         diff = True
-    return propose_mod.run_propose(
-        _repo(args), args["task"], apply=args.get("apply") is True,
-        provider=args.get("provider") or "meta",
-        diff=diff,
-        retry=retry,
+    provider = args.get("provider") or "meta"
+    if provider not in ("meta", "baseten", "fireworks", "custom", "all"):
+        return _tool_error(
+            f"Unknown provider {provider!r}. Use meta, baseten, fireworks, "
+            "custom, or all.")
+    report = propose_mod.run_propose(
+        repo, task, apply=False, provider=provider, diff=diff, retry=retry,
     )
+    if args.get("apply") is True:
+        report = dict(report)
+        report["apply_ignored"] = True
+        report["warning"] = (
+            "propose_change is dry-run only; call apply_verified_change with "
+            "the hypothesis id after a verified pass."
+        )
+    failed = isinstance(report, dict) and report.get("ok") is False
+    return report, failed
 
 
-def _list_hypotheses(args: dict) -> dict:
-    return {"hypotheses": [asdict(h) for h in store.load_hypotheses(_repo(args))]}
+def _apply_verified_change(args: dict) -> tuple[dict, bool]:
+    repo = _repo(args)
+    if repo is None:
+        return _tool_error(
+            "Missing required argument repo_path. "
+            "Pass an absolute path to the git checkout.")
+    hyp_id = args.get("hypothesis_id")
+    if not isinstance(hyp_id, str) or not hyp_id.strip():
+        return _tool_error(
+            "Missing required argument hypothesis_id. "
+            "Pass the id from a verified propose_change result.")
+    report = propose_mod.apply_verified_hypothesis(repo, hyp_id.strip())
+    return report, report.get("ok") is False
+
+
+def _list_hypotheses(args: dict) -> tuple[dict, bool]:
+    repo = _repo(args)
+    if repo is None:
+        return _tool_error(
+            "Missing required argument repo_path. "
+            "Pass an absolute path to the git checkout.")
+    return {"hypotheses": [asdict(h) for h in store.load_hypotheses(repo)]}, False
 
 
 def _schema(**props: dict) -> dict:
@@ -84,50 +163,84 @@ def _schema(**props: dict) -> dict:
 
 _REPO = {"type": "string", "description": "path to the repository"}
 
+# Annotations are additive hints for 2025-03-26+ clients; ignored by older ones.
+_ANN_READ = {"readOnlyHint": True, "openWorldHint": False, "destructiveHint": False}
+_ANN_INDEX = {"readOnlyHint": False, "destructiveHint": False,
+              "idempotentHint": True, "openWorldHint": False}
+_ANN_PROPOSE = {"readOnlyHint": False, "destructiveHint": False,
+                "idempotentHint": False, "openWorldHint": False}
+_ANN_APPLY = {"readOnlyHint": False, "destructiveHint": True,
+              "idempotentHint": False, "openWorldHint": False}
+
 TOOLS = {
     "index_repository": (
         _index_repository,
-        "Index a Python repo into Proofbraid's dependency graph; returns "
-        "files indexed and symbols found.",
+        "Index a Python repo into Proofbraid's dependency graph when the "
+        "graph is stale. Returns files indexed and symbols found. Call "
+        "before propose when files changed outside the daemon.",
         lambda: _schema(repo_path=dict(_REPO)),
+        _ANN_INDEX,
     ),
     "get_graph": (
         _get_graph,
-        f"Return symbols and their call edges (first {GRAPH_LIMIT} symbols).",
-        lambda: _schema(repo_path=dict(_REPO)),
+        "Search or list symbols and call edges. Prefer query= to narrow; "
+        "default limit is small. Do not use this to propose edits.",
+        lambda: _schema(
+            repo_path=dict(_REPO),
+            query={"type": "string", "required": False,
+                   "description": "lexical filter over symbol names"},
+            limit={"type": "integer", "required": False,
+                   "description": f"max symbols to return (default/cap {GRAPH_LIMIT})"},
+        ),
+        _ANN_READ,
     ),
     "verify_repo": (
         _verify_repo,
-        "Run verification (compile, lint when installed, tests); returns "
-        "pass or fail plus the failure output.",
+        "Run verification (compile, lint when installed, tests) on the "
+        "repo as-is. Read-only. Prefer propose_change for model edits.",
         lambda: _schema(repo_path=dict(_REPO)),
+        _ANN_READ,
     ),
     "propose_change": (
         _propose_change,
-        "Ask a model for a change, verify it in a disposable copy, record "
-        "the hypothesis. Dry run by default; apply happens only after a "
-        "verified pass.",
+        "Ask a model for a change and verify it in a disposable copy. "
+        "Always dry-run: never writes the real repo. On success, read the "
+        "hypothesis id and call apply_verified_change only if the user "
+        "wants the change applied. Diff/SEARCH-REPLACE is the default; "
+        "full=true opts into full file contents. If isError and failures "
+        "list tests, fix those symbols and propose again.",
         lambda: _schema(
             repo_path=dict(_REPO),
             task={"type": "string", "description": "what to change"},
             provider={"type": "string", "required": False,
                       "enum": ["meta", "baseten", "fireworks", "custom", "all"],
                       "description": "same names as --provider, default meta"},
-            apply={"type": "boolean", "required": False,
-                   "description": "write to the real repo after a verified "
-                                  "pass (default false)"},
             diff={"type": "boolean", "required": False,
-                  "description": "request strict unified diffs (default true)"},
+                  "description": "request unified diffs / edits (default true)"},
             full={"type": "boolean", "required": False,
                   "description": "request full file contents instead of diffs"},
             retry={"type": "integer", "required": False,
                    "description": "total attempts, 1 to 5 (default 1)"},
         ),
+        _ANN_PROPOSE,
+    ),
+    "apply_verified_change": (
+        _apply_verified_change,
+        "Apply a previously verified hypothesis to the real repository. "
+        "Destructive. Pass hypothesis_id from a successful propose_change. "
+        "Never call this for exploration.",
+        lambda: _schema(
+            repo_path=dict(_REPO),
+            hypothesis_id={"type": "string",
+                           "description": "verified hypothesis id to apply"},
+        ),
+        _ANN_APPLY,
     ),
     "list_hypotheses": (
         _list_hypotheses,
         "Return the recorded hypotheses (verified and failed).",
         lambda: _schema(repo_path=dict(_REPO)),
+        _ANN_READ,
     ),
 }
 
@@ -155,23 +268,23 @@ def handle(message) -> dict | None:
                   "serverInfo": {"name": "proofbraid", "version": __version__}}
     elif method == "tools/list":
         result = {"tools": [
-            {"name": name, "description": desc, "inputSchema": schema()}
-            for name, (_, desc, schema) in TOOLS.items()]}
+            {"name": name, "description": desc, "inputSchema": schema(),
+             "annotations": ann}
+            for name, (_, desc, schema, ann) in TOOLS.items()]}
     elif method == "tools/call":
         name = params.get("name")
         args = params.get("arguments") or {}
         if not isinstance(name, str) or name not in TOOLS:
             return _error(msg_id, -32602, f"unknown tool {name!r}")
+        # Bad / missing args become tool isError so the model can self-correct
+        # (MCP 2025-11-25 guidance). Unknown tools stay protocol errors.
         if not isinstance(args, dict):
-            return _error(msg_id, -32602, "arguments must be an object")
-        missing = [k for k in TOOLS[name][2]()["required"] if k not in args]
-        if missing:
-            return _error(msg_id, -32602,
-                          f"missing arguments: {', '.join(missing)}")
-        try:
-            output, failed = TOOLS[name][0](args), False
-        except Exception as exc:  # report tool failures, never crash the server
-            output, failed = {"error": f"{type(exc).__name__}: {exc}"}, True
+            output, failed = _tool_error("arguments must be an object")
+        else:
+            try:
+                output, failed = TOOLS[name][0](args)
+            except Exception as exc:  # report tool failures, never crash
+                output, failed = {"error": f"{type(exc).__name__}: {exc}"}, True
         if isinstance(output, dict) and output.get("ok") is False:
             failed = True
         result = {"content": [{"type": "text", "text": json.dumps(output, indent=2)}],
