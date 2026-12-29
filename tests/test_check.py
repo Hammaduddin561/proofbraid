@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -57,7 +58,7 @@ class CheckCase(unittest.TestCase):
         if not (self.root / ".git").exists():
             self.git("init", "-q", "-b", "main")
         self.git("add", "-A")
-        self.git("commit", "-q", "-m", "x")
+        self.git("commit", "-q", "--allow-empty", "-m", "x")
 
     def diff_of(self, **files):
         """git's own diff for a change, with the tree put back afterwards."""
@@ -266,6 +267,21 @@ class TestGateFixes(CheckCase):
         with mock.patch.object(propose.sandbox_mod, "verify_in_sandbox", fake):
             check.check_patch(self.root, text, sandbox="bwrap", mutant_probe=1)
         self.assertEqual(used, ["bwrap", "bwrap"])
+
+    @unittest.skipUnless(
+        subprocess.run(["bwrap", "--ro-bind", "/", "/", "true"],
+                       capture_output=True).returncode == 0
+        if shutil.which("bwrap") else False, "needs a working bwrap")
+    def test_real_bwrap_accepts_good_and_rejects_bad(self):
+        self.write(calc=CALC, test_calc=TEST)
+        good = self.diff_of(calc=CALC + "\n\nX = 1\n")
+        bad = self.diff_of(calc=BROKEN)
+        report = check.check_patch(self.root, good, sandbox="bwrap")
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["verified_via"], "bwrap")
+        report = check.check_patch(self.root, bad, sandbox="bwrap")
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["baseline"], "pass", report)
 
     def test_src_layout_tests_import_the_copy(self):
         live = self.root.parent / "live"
