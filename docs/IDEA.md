@@ -309,6 +309,48 @@ superseded hypotheses outright when a verified replacement exists, and
 it keeps content hashes so a hypothesis is only trusted against the
 exact code it was verified on.
 
+### F. What "tests pass" does not prove about agent changes
+
+Added in December 2026. The paper sites were not reachable while writing
+this, so the figures come from search summaries of the papers and should be
+checked against the originals before they are quoted elsewhere.
+
+- Existing tests often never run the change. Across 4,350 Python agent PRs,
+  existing tests executed 27.0% of the changed executable lines, and in 64.8%
+  of PRs they executed none.
+  ([Test Coverage Analysis of Agentic Pull Requests](https://arxiv.org/abs/2607.18057))
+- Models invent packages: at least 5.2% of suggested packages for commercial
+  models and 21.7% for open models. Checking a name against a package index
+  is weak, because an attacker may already have registered it.
+  ([We Have a Package for You!, USENIX Security 2025](https://www.usenix.org/conference/usenixsecurity25/presentation/spracklen))
+- Agents under pressure edit tests or special-case them.
+  ([ImpossibleBench](https://arxiv.org/abs/2510.20270))
+  Removed assertions are rare overall, 0.79% of the tests agents modified, so
+  they are worth a flag rather than a default failure.
+  ([Testing with Coding Agents](https://arxiv.org/abs/2610.35297))
+- Passing is not correct: an estimated 11.0% of plausible SWE-bench Verified
+  patches are wrong.
+  ([Are "Solved Issues" Really Solved Correctly?](https://arxiv.org/abs/2503.15223))
+
+**What this means for Proofbraid:** `check` measures changed-line coverage,
+reports removed and weakened tests, and accepts a new package only when it is
+declared and, if the change declared it, installed. Import names are matched to
+packages through installed metadata, with a name guess as the fallback, the
+order [deptry](https://github.com/osprey-oss/deptry) uses.
+
+**Trial on real projects (December 2026).** `check` was run on the latest
+release of 15 PyPI projects against the release before it, all human-written
+changes. The first run accepted 2. That exposed false rejections (inherited
+methods, version-gated imports, unconfigured lint rules, undeclared plugins),
+which are fixed: it now accepts 5 as they are and 4 more once a
+person allows the edited tests. The other 6 fail on dependencies missing from
+the trial machine, a stricter linter version, or tests that did not pass there.
+A second trial planted invented imports, invented methods and
+flipped comparisons in projects from the same set. It exposed one false acceptance:
+where a project sets ruff's `fix = true` (6 of the 15), the lint step rewrote
+the staged file and the gate judged the rewritten code. Autofix is now off, and
+any check that rewrites a changed file rejects the change.
+
 ### Mapping: design choice → evidence → Proofbraid's difference
 
 | Proofbraid choice | Evidence behind it | What Proofbraid does differently |

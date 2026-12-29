@@ -130,9 +130,9 @@ class TestSafety(unittest.TestCase):
         seen = {}
         real = propose_mod.verify.verify_repo
 
-        def spy(path, lint_paths=None):
+        def spy(path, lint_paths=None, **kwargs):
             seen["lint_paths"] = lint_paths
-            return real(path, lint_paths=lint_paths)
+            return real(path, lint_paths=lint_paths, **kwargs)
 
         with mock.patch.object(propose_mod.verify, "verify_repo", side_effect=spy), \
                 mock.patch.object(propose_mod.providers, "chat_json",
@@ -158,8 +158,12 @@ class TestSafety(unittest.TestCase):
             calls.clear()
             verify_mod.verify_repo(self.repo)
             whole = [cmd for cmd in calls if "ruff" in cmd[0]]
-        self.assertEqual(scoped, [["/usr/bin/ruff", "check", "calc.py"]])
-        self.assertEqual(whole, [["/usr/bin/ruff", "check", "."]])
+        self.assertEqual(scoped, [["/usr/bin/ruff", "check", "--no-fix", "--no-cache",
+                                  "--output-format", "concise", "--isolated",
+                                  "--select", "E9,F63,F7,F82", "calc.py"]])
+        self.assertEqual(whole, [["/usr/bin/ruff", "check", "--no-fix", "--no-cache",
+                                  "--output-format", "concise", "--isolated",
+                                  "--select", "E9,F63,F7,F82", "."]])
 
 
 class TestFreshness(unittest.TestCase):

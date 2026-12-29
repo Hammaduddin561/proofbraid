@@ -77,13 +77,35 @@ def _cmd_propose(args) -> int:
         retry=args.retry,
         mutant_probe=getattr(args, "mutant_probe", 0) or 0,
         allow_empty_oracle=getattr(args, "allow_empty_oracle", False),
+        min_coverage=args.min_coverage, strict_tests=args.strict_tests,
     )
     print(json.dumps(report, indent=2))
     return 0 if report.get("ok") else 1
 
 
+def _percent(text: str) -> float:
+    value = float(text)
+    if not 0 <= value <= 100:
+        raise argparse.ArgumentTypeError("must be between 0 and 100")
+    return value
+
+
+def _add_gates(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--min-coverage", type=_percent, default=0, metavar="PCT",
+                   help="fail unless tests execute at least PCT%% of the "
+                        "changed lines")
+    p.add_argument("--strict-tests", action="store_true",
+                   help="fail when an existing test is removed, skipped, or "
+                        "loses assertions")
+
+
 def _cmd_check(args) -> int:
     from proofbraid import check as check_mod  # noqa: E402
+    gates = {"coverage": not args.no_coverage,
+             "min_coverage": args.min_coverage,
+             "strict_tests": args.strict_tests,
+             "allow_known_failures": args.allow_known_failures,
+             "allow_test_updates": args.allow_test_updates}
     if args.base is not None:
         if args.apply:
             print("--apply needs --patch: --base checks files already on disk",
@@ -91,7 +113,7 @@ def _cmd_check(args) -> int:
             return 2
         report = check_mod.check_base(
             Path(args.repo), args.base, sandbox=args.sandbox,
-            mutant_probe=args.mutant_probe)
+            mutant_probe=args.mutant_probe, **gates)
     else:
         try:
             data = (sys.stdin.buffer.read() if args.patch == "-"
@@ -103,7 +125,7 @@ def _cmd_check(args) -> int:
         report = check_mod.check_patch(
             Path(args.repo), patch, task=args.task, apply=args.apply,
             sandbox=args.sandbox, mutant_probe=args.mutant_probe,
-            allow_empty_oracle=args.allow_empty_oracle)
+            allow_empty_oracle=args.allow_empty_oracle, **gates)
     print(json.dumps(report, indent=2))
     return 0 if report.get("ok") else 1
 
@@ -219,6 +241,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-empty-oracle", action="store_true",
                    help="allow --apply when no pre-existing tests exist "
                         "(default: refuse vacuous compile_lint applies)")
+    _add_gates(p)
     p.set_defaults(func=_cmd_propose)
 
     p = sub.add_parser("check",
@@ -239,6 +262,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--mutant-probe", type=int, default=0, metavar="N")
     p.add_argument("--allow-empty-oracle", action="store_true",
                    help="allow --apply when no pre-existing tests exist")
+    p.add_argument("--allow-known-failures", action="store_true",
+                   help="accept test failures that already happen without the "
+                        "change; do not use it to check a bug fix")
+    p.add_argument("--allow-test-updates", action="store_true",
+                   help="accept a behaviour change whose failing tests are all "
+                        "in files the change edits; review conflicting_tests "
+                        "first")
+    p.add_argument("--no-coverage", action="store_true",
+                   help="skip the second, traced test run that measures "
+                        "changed-line coverage")
+    _add_gates(p)
     p.set_defaults(func=_cmd_check)
 
     p = sub.add_parser("retrieve",

@@ -18,11 +18,14 @@ import ast
 import builtins
 import hashlib
 import json
+import operator
 import os
 import re
 import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+
+from . import deps
 
 IGNORE_DIRS = {
     ".git", ".proofbraid", "__pycache__", ".venv", "venv", "node_modules",
@@ -80,13 +83,20 @@ def _git_revs(root: Path, files: list[str]) -> tuple[str | None, dict[str, str]]
             ["git", "rev-parse", "HEAD"], cwd=root, capture_output=True,
             text=True, timeout=10)
         head = head_proc.stdout.strip() if head_proc.returncode == 0 else None
+        # One walk over history, newest first, not one process per file.
+        proc = subprocess.run(
+            ["git", "-c", "core.quotepath=off", "log", "--relative",
+             "--format=%x00%H", "--name-only"],
+            cwd=root, capture_output=True, text=True, timeout=30)
         revs: dict[str, str] = {}
-        for rel in files:
-            proc = subprocess.run(
-                ["git", "log", "-1", "--format=%H", "--", rel], cwd=root,
-                capture_output=True, text=True, timeout=10)
-            if proc.returncode == 0 and proc.stdout.strip():
-                revs[rel] = proc.stdout.strip()
+        wanted = set(files)
+        for entry in proc.stdout.split("\0")[1:]:
+            commit, _, names = entry.partition("\n")
+            for rel in wanted.intersection(names.splitlines()):
+                revs[rel] = commit
+                wanted.discard(rel)
+            if not wanted:
+                break
         return head, revs
     except (OSError, subprocess.SubprocessError):
         return None, {}
@@ -591,6 +601,7 @@ def symbol_scoped_diagnostics(graph: Graph, root: Path, error: str,
 _FILE_LINE = re.compile(r"""File ["']([^"']+\.py)["'], line (\d+)""")
 _PY_LINE = re.compile(r"""((?:[\w.-]+/)*[\w.-]+\.py):(\d+)""")
 _BUILTINS = set(dir(builtins))
+_DEFS = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 
 _HOOK_NAMES = {"conftest.py", "sitecustomize.py", "usercustomize.py"}
@@ -741,6 +752,111 @@ def _import_keys(tree: ast.AST) -> set[tuple]:
     return keys
 
 
+def _optional_import_lines(tree: ast.AST) -> set[int]:
+    """Lines of imports whose failure the code handles itself."""
+    def catches(handler: ast.ExceptHandler) -> bool:
+        kinds = (handler.type.elts if isinstance(handler.type, ast.Tuple)
+                 else [handler.type])
+        return any(isinstance(kind, ast.Name)
+                   and kind.id in {"ImportError", "ModuleNotFoundError"}
+                   for kind in kinds)
+
+    return _import_lines(
+        stmt for attempt in ast.walk(tree) if isinstance(attempt, ast.Try)
+        and any(map(catches, attempt.handlers)) for stmt in attempt.body)
+
+
+def _import_lines(stmts) -> set[int]:
+    return {node.lineno for stmt in stmts for node in ast.walk(stmt)
+            if isinstance(node, (ast.Import, ast.ImportFrom))}
+
+
+def _other_python_lines(tree: ast.AST) -> set[int]:
+    """Lines of imports behind a ``sys.version_info`` test that is not this
+    interpreter's branch, so nothing here can resolve them."""
+    compare = {ast.GtE: operator.ge, ast.Gt: operator.gt,
+               ast.Lt: operator.lt, ast.LtE: operator.le}
+    found: set[int] = set()
+    for node in ast.walk(tree):
+        test = getattr(node, "test", None)
+        if not (isinstance(node, ast.If) and isinstance(test, ast.Compare)
+                and ast.unparse(test.left) == "sys.version_info"
+                and len(test.ops) == 1 and type(test.ops[0]) in compare):
+            continue
+        try:
+            version = ast.literal_eval(test.comparators[0])
+            taken = compare[type(test.ops[0])](sys.version_info, version)
+        except (ValueError, TypeError):
+            continue
+        found |= _import_lines(node.orelse if taken else node.body)
+    return found
+
+
+class _ClassScope:
+    """Decides whether ``self.name`` could exist on a class.
+
+    Only a class whose whole ancestry is in the repo can be ruled out. A base
+    from elsewhere (``dict``, a framework class) may define anything.
+    """
+
+    def __init__(self, root: Path, graph: Graph, sources: dict[str, str]):
+        self.root, self.graph, self.sources = root, graph, sources
+        self.trees: dict[str, ast.AST | None] = {}
+
+    def _find(self, name: str, tree: ast.AST) -> list[ast.ClassDef]:
+        trees = [tree]
+        files = {s.file for s in self.graph.symbols
+                 if s.kind == "class" and s.name == name} | {
+                     rel for rel, text in self.sources.items()
+                     if rel.endswith(".py") and f"class {name}" in text}
+        for rel in files:
+            if rel not in self.trees:
+                text = self.sources.get(rel)
+                if text is None:
+                    text = (self.root / rel).read_text(
+                        encoding="utf-8", errors="replace")
+                self.trees[rel] = _parse(text)
+            if self.trees[rel] is not None:
+                trees.append(self.trees[rel])
+        return [node for item in trees for node in ast.walk(item)
+                if isinstance(node, ast.ClassDef) and node.name == name]
+
+    def may_have(self, name: str, tree: ast.AST, line: int) -> bool:
+        enclosing = [node for node in ast.walk(tree)
+                     if isinstance(node, ast.ClassDef)
+                     and node.lineno <= line <= (node.end_lineno or line)]
+        if not enclosing:
+            return True  # ``self`` outside a class: a mixin-style function
+        queue = [max(enclosing, key=lambda node: node.lineno)]
+        seen: set[int] = set()
+        while queue:
+            cls = queue.pop()
+            if id(cls) in seen:
+                continue
+            seen.add(id(cls))
+            if cls.keywords or cls.decorator_list:
+                return True  # a metaclass or decorator can add attributes
+            for node in ast.walk(cls):
+                if (isinstance(node, _DEFS)
+                        and node.name in {name, "__getattr__", "__getattribute__"}):
+                    return True
+                if (isinstance(node, (ast.Name, ast.Attribute))
+                        and isinstance(node.ctx, ast.Store)
+                        and getattr(node, "attr", getattr(node, "id", "")) == name):
+                    return True
+            for base in cls.bases:
+                if isinstance(base, ast.Subscript):
+                    base = base.value  # Generic[T]
+                label = getattr(base, "attr", getattr(base, "id", ""))
+                if label == "object":
+                    continue
+                local = self._find(label, tree)
+                if not local:
+                    return True
+                queue.extend(local)
+        return False
+
+
 def _module_file(module: str, files: set[str]) -> str | None:
     if not module:
         return None
@@ -809,7 +925,8 @@ def unresolved_references(root: Path, graph: Graph,
     Checked after the proposal is written to the temp copy. A new bare call
     must be a builtin, a symbol already in the graph, or a name the proposal
     itself defines. A new import must be the standard library, a module this
-    repo already imports, or a file in the repo, and a name taken from a
+    repo already imports, a declared dependency (see ``deps``), or a file in
+    the repo, and a name taken from a
     local module must be defined there. Test files are skipped: ``assertEqual``
     is the framework, and the test oracle covers them separately.
     """
@@ -826,6 +943,20 @@ def unresolved_references(root: Path, graph: Graph,
         methods |= _method_names(tree)
     graph_names = {sym.name for sym in graph.symbols}
     known = _known_external(graph, files)
+    scope = _ClassScope(root, graph, sources)
+    declared: tuple[set[str], set[str]] | None = None
+    local_tops = {part for rel in files for part in Path(rel).with_suffix("").parts}
+
+    def dependency_problem(module: str, optional: bool) -> str | None:
+        """None when ``module`` is a usable declared dependency."""
+        nonlocal declared
+        if declared is None:
+            declared = deps.declared(root, sources)
+        problem = deps.import_problem(module, *declared, optional=optional)
+        if problem and module.split(".")[0] in local_tops:
+            return "not found in the repo"
+        return problem
+
     problems: list[str] = []
     seen: set[str] = set()
 
@@ -856,21 +987,27 @@ def unresolved_references(root: Path, graph: Graph,
             else:
                 if name.startswith("__") and name.endswith("__"):
                     continue
-                if name in methods or name in definitions:
+                if (name in methods or name in definitions
+                        or scope.may_have(name, new_tree, line)):
                     continue
                 add(f"unresolved method {name} in {rel}:{line}")
+        optional = _optional_import_lines(new_tree)
         old_imports = set()
         if old_tree is not None:
             old_imports = {key[:-1] for key in _import_keys(old_tree)}
+        unreachable = _other_python_lines(new_tree)
+        blamed: set[str] = set()
         for key in _import_keys(new_tree):
-            if key[:-1] in old_imports:
+            if key[:-1] in old_imports or key[-1] in unreachable:
                 continue
             if key[0] == "import":
                 module, line = key[1], key[2]
                 if (_is_stdlib(module) or module.split(".")[0] in known
                         or _module_file(module, files)):
                     continue
-                add(f"unresolved import {module} in {rel}:{line}")
+                problem = dependency_problem(module, line in optional)
+                if problem:
+                    add(f"unresolved import {module} in {rel}:{line} ({problem})")
             else:
                 _kind, level, module, name, line = key
                 resolved = _relative_module(rel, level, module) if level else module
@@ -880,7 +1017,10 @@ def unresolved_references(root: Path, graph: Graph,
                     continue
                 target = _module_file(resolved, files) if resolved else None
                 if name == "*":
-                    if target is None and not _is_stdlib(resolved):
+                    if (target is None and not _is_stdlib(resolved)
+                            and resolved.split(".")[0] not in known
+                            and (level or dependency_problem(
+                                resolved, line in optional))):
                         add(f"unresolved import * from {label} in {rel}:{line}")
                     continue
                 if target is not None and name in _exports(target, root, graph, sources):
@@ -892,7 +1032,15 @@ def unresolved_references(root: Path, graph: Graph,
                         resolved.split(".")[0] in known if resolved else False)):
                     continue
                 shown = f"{name} from {label}" if label else name
-                add(f"unresolved import {shown} in {rel}:{line}")
+                if not target and not level:
+                    if resolved in blamed:
+                        continue  # one report per missing package and file
+                    blamed.add(resolved)
+                problem = (f"{target} does not define it" if target else
+                           "not found in the repo" if level else
+                           dependency_problem(resolved, line in optional))
+                if problem:
+                    add(f"unresolved import {shown} in {rel}:{line} ({problem})")
     return problems
 
 
