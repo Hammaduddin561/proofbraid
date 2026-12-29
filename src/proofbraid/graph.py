@@ -107,18 +107,19 @@ def _index_python_file(path: Path, rel: str) -> tuple[list[Symbol], list[str]]:
             if isinstance(node, ast.ImportFrom) and node.module:
                 imports.append(node.module)
     for node in tree.body:
-        if isinstance(node, ast.FunctionDef):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             symbols.append(_symbol_from_func(node, rel, "function"))
         elif isinstance(node, ast.ClassDef):
             symbols.append(Symbol(node.name, "class", rel, node.lineno,
                                   end_line=node.end_lineno or node.lineno))
             for item in node.body:
-                if isinstance(item, ast.FunctionDef):
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     symbols.append(_symbol_from_func(item, rel, "method"))
     return symbols, sorted(set(imports))
 
 
-def _symbol_from_func(node: ast.FunctionDef, rel: str, kind: str) -> Symbol:
+def _symbol_from_func(node: ast.FunctionDef | ast.AsyncFunctionDef,
+                      rel: str, kind: str) -> Symbol:
     calls = set()
     for child in ast.walk(node):
         if isinstance(child, ast.Call):
@@ -648,17 +649,6 @@ def _parse(text: str) -> ast.AST | None:
         return None
 
 
-def _assigned(target: ast.AST) -> set[str]:
-    if isinstance(target, ast.Name):
-        return {target.id}
-    if isinstance(target, (ast.Tuple, ast.List)):
-        names: set[str] = set()
-        for elt in target.elts:
-            names.update(_assigned(elt))
-        return names
-    return set()
-
-
 def _binding_names(tree: ast.AST) -> set[str]:
     """Names a file defines: functions, classes, imports, assignments, args."""
     names: set[str] = set()
@@ -687,13 +677,11 @@ def _binding_names(tree: ast.AST) -> set[str]:
                 if alias.name == "*":
                     continue
                 names.add(alias.asname or alias.name)
-        elif isinstance(node, ast.Assign):
-            for target in node.targets:
-                names.update(_assigned(target))
-        elif isinstance(node, ast.AnnAssign):
-            names.update(_assigned(node.target))
-        elif isinstance(node, ast.NamedExpr):
-            names.update(_assigned(node.target))
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            # Assignments, loop and comprehension targets, ``with ... as``.
+            names.add(node.id)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            names.add(node.name)
     return names
 
 
@@ -781,10 +769,20 @@ def _is_stdlib(module: str) -> bool:
     return bool(top) and top in sys.stdlib_module_names
 
 
-def _exports(rel: str, graph: Graph, sources: dict[str, str]) -> set[str]:
-    """Names a module defines after the proposal, or before it if untouched."""
-    if rel in sources:
-        tree = _parse(sources[rel])
+def _exports(rel: str, root: Path, graph: Graph,
+             sources: dict[str, str]) -> set[str]:
+    """Names a module defines after the proposal, or before it if untouched.
+
+    The graph only records functions, classes and methods, so an untouched
+    module is parsed from disk to see its constants and re-exports too.
+    """
+    text = sources.get(rel)
+    if text is None:
+        src = root / rel
+        if src.is_file() and not src.is_symlink():
+            text = src.read_text(encoding="utf-8", errors="replace")
+    if text is not None:
+        tree = _parse(text)
         return _binding_names(tree) if tree is not None else set()
     return {sym.name for sym in graph.symbols if sym.file == rel}
 
@@ -885,7 +883,7 @@ def unresolved_references(root: Path, graph: Graph,
                     if target is None and not _is_stdlib(resolved):
                         add(f"unresolved import * from {label} in {rel}:{line}")
                     continue
-                if target is not None and name in _exports(target, graph, sources):
+                if target is not None and name in _exports(target, root, graph, sources):
                     continue
                 child = f"{resolved}.{name}" if resolved else name
                 if _module_file(child, files):

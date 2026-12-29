@@ -44,7 +44,7 @@ class TestMcpServer(unittest.TestCase):
         tools = resp["result"]["tools"]
         self.assertEqual({t["name"] for t in tools}, {
             "index_repository", "get_graph", "verify_repo",
-            "propose_change", "apply_verified_change", "list_hypotheses"})
+            "propose_change", "check_change", "apply_verified_change", "list_hypotheses"})
         self.assertTrue(all(t["description"] and t["inputSchema"] for t in tools))
         self.assertTrue(all("annotations" in t for t in tools))
 
