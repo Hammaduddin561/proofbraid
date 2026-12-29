@@ -145,16 +145,24 @@ def _check_change(args: dict) -> tuple[dict, bool]:
         return _tool_error(
             "Pass exactly one of patch (a unified diff) or base (a git ref "
             "such as HEAD, to check edits already on disk).")
+    minimum = args.get("min_coverage", 0)
+    if (isinstance(minimum, bool) or not isinstance(minimum, (int, float))
+            or not 0 <= minimum <= 100):
+        return _tool_error("min_coverage must be a number from 0 to 100.")
+    gates = {"min_coverage": minimum,
+             "strict_tests": args.get("strict_tests") is True}
+    # The flags that relax the gate are CLI-only: an agent must not be able
+    # to excuse its own change.
     value = patch if base is None else base
     if not isinstance(value, str) or not value.strip():
         return _tool_error("patch and base must be non-empty strings.")
     if base is not None:
-        report = check_mod.check_base(repo, base)
+        report = check_mod.check_base(repo, base, **gates)
     else:
         task = args.get("task")
         report = check_mod.check_patch(
             repo, patch, task=task if isinstance(task, str) and task.strip()
-            else "external patch")
+            else "external patch", **gates)
     return report, report.get("ok") is False
 
 
@@ -256,7 +264,8 @@ TOOLS = {
         "(a unified diff, not yet applied) to get a hypothesis id for "
         "apply_verified_change, or base (a git ref, e.g. HEAD) to check "
         "edits already on disk against that ref's original tests. Editing "
-        "or deleting a failing test does not make the check pass.",
+        "or deleting a failing test does not make the check pass. Read "
+        "changed_line_coverage.missed for changed lines no test executed.",
         lambda: _schema(
             repo_path=dict(_REPO),
             patch={"type": "string", "required": False,
@@ -265,6 +274,12 @@ TOOLS = {
                   "description": "git ref to compare the working tree with"},
             task={"type": "string", "required": False,
                   "description": "short label stored with the hypothesis"},
+            min_coverage={"type": "number", "required": False,
+                          "description": "fail below this percent of changed "
+                                         "lines executed by tests (default 0)"},
+            strict_tests={"type": "boolean", "required": False,
+                          "description": "fail if existing tests are removed, "
+                                         "skipped or lose assertions"},
         ),
         _ANN_PROPOSE,
     ),

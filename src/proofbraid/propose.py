@@ -26,12 +26,13 @@ import difflib
 import hashlib
 import re
 import shutil
-import sys
 import tempfile
 from pathlib import Path, PureWindowsPath
 
 from . import aux_calls as aux_mod
+from . import deps
 from . import graph as graph_mod
+from . import linecov
 from . import providers
 from . import sandbox as sandbox_mod
 from . import store, verify
@@ -569,7 +570,8 @@ def run_propose(root: Path, task: str, apply: bool = False,
                 provider: str = "meta", sandbox: str = "local",
                 diff: bool = True, retry: int = 1,
                 mutant_probe: int = 0,
-                allow_empty_oracle: bool = False) -> dict:
+                allow_empty_oracle: bool = False,
+                min_coverage: float = 0, strict_tests: bool = False) -> dict:
     """Run one propose cycle with up to `retry` attempts (clamped to 1..5).
 
     Diff mode is the default (Agentless/Aider). Pass ``diff=False`` for
@@ -640,6 +642,7 @@ def run_propose(root: Path, task: str, apply: bool = False,
             {**base, "usage": usage}, number, graph,
             mutant_probe=mutant_probe,
             allow_empty_oracle=allow_empty_oracle,
+            min_coverage=min_coverage, strict_tests=strict_tests,
         )
         if report["ok"]:
             log.append({"attempt": number, "ok": True})
@@ -753,15 +756,6 @@ def _commit_files(root: Path, updates: dict[str, bytes]) -> None:
         raise
 
 
-def _repo_has_tests(root: Path) -> bool:
-    if (root / "tests").is_dir() or (root / "test").is_dir():
-        return True
-    for path in graph_mod.iter_python_files(root):
-        if graph_mod.is_test_rel(path.relative_to(root).as_posix()):
-            return True
-    return False
-
-
 def _quarantine_tests(real_root: Path, tmp_path: Path, rels: list[str]) -> None:
     """Put the pre-existing tests/hooks back and drop ones the proposal added."""
     for rel in rels:
@@ -844,22 +838,60 @@ def _apply_entry(original: str, entry: dict, prefer_diff: bool,
     raise ValueError("entry needs diff, edits, or content")
 
 
-def _test_names(text: str) -> set[str]:
-    """Test functions in one file, as ``name`` or ``Class.name``."""
+_FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+def _callee(node: ast.AST) -> str:
+    """Last name of a decorator or call: ``pytest.mark.skip(...)`` -> skip."""
+    if isinstance(node, ast.Call):
+        node = node.func
+    return (node.attr if isinstance(node, ast.Attribute)
+            else node.id if isinstance(node, ast.Name) else "")
+
+
+def _is_skip(node: ast.AST) -> bool:
+    return _callee(node).lower() in {
+        "skip", "skipif", "skipunless", "xfail", "expectedfailure",
+        "skiptest", "importorskip"}
+
+
+def _assertion_count(func: ast.AST) -> int:
+    """Assertions in a test. ``assert True`` and other constants do not count."""
+    return sum(
+        (isinstance(node, ast.Assert) and not isinstance(node.test, ast.Constant))
+        or (isinstance(node, ast.Call)
+            and (_callee(node).lower().startswith("assert")
+                 or _callee(node) in {"raises", "warns", "fail"}))
+        for node in ast.walk(func))
+
+
+def _test_facts(text: str) -> dict[str, tuple[int, bool]]:
+    """``{name or Class.name: (assertions, skipped)}`` for one test file."""
     try:
         tree = ast.parse(text)
     except (SyntaxError, ValueError):
-        return set()
-    funcs = (ast.FunctionDef, ast.AsyncFunctionDef)
-    names: set[str] = set()
+        return {}
+    module_skip = any(
+        isinstance(node, ast.Assign)
+        and any(getattr(target, "id", "") == "pytestmark" for target in node.targets)
+        and any(_is_skip(child) for child in ast.walk(node.value))
+        for node in tree.body)
+    facts: dict[str, tuple[int, bool]] = {}
+
+    def add(prefix: str, func: ast.AST, skipped: bool) -> None:
+        skipped = skipped or any(map(_is_skip, func.decorator_list)) or any(
+            isinstance(node, ast.Call) and _is_skip(node) for node in ast.walk(func))
+        facts[prefix + func.name] = (_assertion_count(func), skipped)
+
     for node in tree.body:
-        if isinstance(node, funcs) and node.name.startswith("test"):
-            names.add(node.name)
+        if isinstance(node, _FUNCS) and node.name.startswith("test"):
+            add("", node, module_skip)
         elif isinstance(node, ast.ClassDef):
-            names.update(f"{node.name}.{item.name}" for item in node.body
-                         if isinstance(item, funcs)
-                         and item.name.startswith("test"))
-    return names
+            skipped = module_skip or any(map(_is_skip, node.decorator_list))
+            for item in node.body:
+                if isinstance(item, _FUNCS) and item.name.startswith("test"):
+                    add(f"{node.name}.", item, skipped)
+    return facts
 
 
 def _count_collected_tests(root: Path) -> int:
@@ -867,23 +899,79 @@ def _count_collected_tests(root: Path) -> int:
     total = 0
     for path in graph_mod.iter_python_files(root):
         if graph_mod.is_test_rel(path.relative_to(root).as_posix()):
-            total += len(_test_names(
+            total += len(_test_facts(
                 path.read_text(encoding="utf-8", errors="replace")))
     return total
 
 
-def _removed_tests(root: Path, contents: dict[str, str | None]) -> list[str]:
-    """Tests that exist now but not after the change (moves are not removals)."""
-    before: set[str] = set()
-    after: set[str] = set()
+def _test_changes(root: Path, contents: dict[str, str | None]
+                  ) -> dict[str, list[str]]:
+    """Existing tests the change removes or weakens; empty when none.
+
+    A test moved to another changed file is not removed. Fewer assertions can
+    be a fair refactor, so this is evidence for a reviewer, not proof.
+    """
+    before: dict[tuple[str, str], tuple[int, bool]] = {}
+    after: dict[tuple[str, str], tuple[int, bool]] = {}
     for rel, text in contents.items():
         if not rel.endswith(".py") or not graph_mod.is_test_rel(rel):
             continue
         src = contained_path(root, rel)
         if src is not None and src.is_file():
-            before |= _test_names(src.read_text(encoding="utf-8", errors="replace"))
-        after |= _test_names(text or "")
-    return sorted(before - after)
+            old = src.read_text(encoding="utf-8", errors="replace")
+            before.update({(rel, k): v for k, v in _test_facts(old).items()})
+        after.update({(rel, k): v for k, v in _test_facts(text or "").items()})
+    moved = {name: facts for (_rel, name), facts in after.items()}
+    removed, weakened = [], []
+    for key, (asserts, skipped) in sorted(before.items()):
+        now = after.get(key) or moved.get(key[1])
+        if now is None:
+            removed.append(key[1])
+        elif now[1] and not skipped:
+            weakened.append(f"{key[1]}: now skipped")
+        elif now[0] < asserts:
+            weakened.append(f"{key[1]}: assertions {asserts} -> {now[0]}")
+    return {key: value for key, value in
+            (("removed_tests", removed), ("weakened_tests", weakened)) if value}
+
+
+def _edited_failing_tests(failures: list[str], test_rels: list[str]) -> list[str]:
+    """Failing tests, when the change edits the file of every one of them."""
+    text = "\n".join(failures)
+    found = {}
+    for name in re.findall(r"^(?:FAILED|ERROR) ([^\s(]\S*)", text, re.MULTILINE):
+        found[name] = name.split("::")[0] in test_rels
+    for name in re.findall(r"^(?:FAIL|ERROR): \S+ \((.+?)\)", text, re.MULTILINE):
+        found[name] = any(Path(rel).stem in name.split(".") for rel in test_rels)
+    return sorted(found) if found and all(found.values()) else []
+
+
+def _change_evidence(root: Path, contents: dict[str, str | None]) -> dict:
+    """Facts about the change that a reviewer should see either way."""
+    evidence: dict = _test_changes(root, contents)
+    before, after = deps.declared(
+        root, {rel: text or "" for rel, text in contents.items()})
+    if after - before:
+        evidence["new_dependencies"] = [
+            {"name": name, "installed": deps.installed(name)}
+            for name in sorted(after - before)]
+    return evidence
+
+
+def _measure_coverage(root: Path, tmp_path: Path,
+                      contents: dict[str, str | None], sandbox: str,
+                      tolerate_failures: bool = False) -> dict:
+    changed = {}
+    for rel, text in contents.items():
+        if text is None or not rel.endswith(".py") or graph_mod.is_test_rel(rel):
+            continue
+        src = contained_path(root, rel)
+        old = (src.read_bytes().decode("utf-8", "replace")
+               if src is not None and src.is_file() else "")
+        changed[rel] = linecov.changed_lines(old, text)
+    run = (sandbox_mod.suite_runner(tmp_path, sandbox)
+           if verify.has_tests(tmp_path) else None)
+    return linecov.measure(tmp_path, changed, run, tolerate_failures)
 
 
 def _mutant_probe(tmp_path: Path, root: Path, changed: list[str],
@@ -1049,7 +1137,10 @@ def apply_verified_hypothesis(root: Path, hypothesis_id: str,
 def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
              apply: bool, base: dict, attempt: int,
              graph: graph_mod.Graph, mutant_probe: int = 0,
-             allow_empty_oracle: bool = False) -> dict:
+             allow_empty_oracle: bool = False, coverage: bool = False,
+             min_coverage: float = 0, strict_tests: bool = False,
+             allow_known_failures: bool = False,
+             allow_test_updates: bool = False) -> dict:
     """Stage one proposal in a fresh temp copy and verify it. Records and
     applies only on a verified pass; failures are left to the caller."""
     provider_used = base["provider"]
@@ -1075,6 +1166,9 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
     with tempfile.TemporaryDirectory(prefix="proofbraid-") as tmp:
         tmp_path = Path(tmp) / "repo"
         shutil.copytree(root, tmp_path, ignore=_copy_ignore)
+        # Untouched copy to compare with; tools must not write to the real repo.
+        base_path = Path(tmp) / "base"
+        shutil.copytree(root, base_path, ignore=_copy_ignore)
         changed = []
         new_contents: dict[str, str | None] = {}
         for entry in files:
@@ -1119,7 +1213,7 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
             changed.append(rel)
         diff_text = _unified_diff(root, new_contents)
         content_hashes = _content_hashes(new_contents)
-        removed_tests = _removed_tests(root, new_contents)
+        evidence = _change_evidence(root, new_contents)
         unresolved = graph_mod.unresolved_references(
             root, graph, {rel: text or "" for rel, text in new_contents.items()})
         if unresolved:
@@ -1127,17 +1221,47 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
                     "failures": unresolved, "provider": provider_used,
                     "provider_attempts": attempts, "usage": usage,
                     "mode": mode, "_hashes": content_hashes,
-                    "_diff": diff_text, "_oracle": "unresolved_references"}
+                    "_diff": diff_text, "_oracle": "unresolved_references",
+                    **evidence}
+
+        # What was staged when the last check ran; only these bytes are applied.
+        tested: dict[str, bytes | None] = {}
+
+        def _staged_bytes() -> dict[str, bytes | None]:
+            found = {}
+            for rel in changed:
+                path = contained_path(tmp_path, rel)
+                found[rel] = (path.read_bytes()
+                              if path is not None and path.is_file() else None)
+            return found
 
         def _checked():
+            tested.clear()
+            tested.update(_staged_bytes())
+            failures, via = _run_checks()
+            rewritten = [rel for rel, data in _staged_bytes().items()
+                         if data != tested[rel]]
+            if failures is not None and rewritten:
+                failures = [*failures, "the checks rewrote changed files, so the "
+                            "result is not about this change: "
+                            + ", ".join(rewritten)]
+            return failures, via
+
+        def _run_checks():
             try:
-                return sandbox_mod.verify_in_sandbox(
-                    tmp_path, sandbox=sandbox, lint_paths=changed, apply=apply)
-            except FileNotFoundError as exc:
-                return None, str(exc)
-            except RuntimeError as exc:
-                return None, str(exc)
-            except ValueError as exc:
+                failures, via = sandbox_mod.verify_in_sandbox(
+                    tmp_path, sandbox=sandbox, lint_paths=changed, apply=apply,
+                    base=base_path)
+                if (allow_known_failures and failures
+                        and all(f.startswith("tests failed:") for f in failures)):
+                    known = verify.known_failures(
+                        tmp_path, sandbox_mod.suite_runner(tmp_path, sandbox),
+                        base_path, sandbox_mod.suite_runner(base_path, sandbox))
+                    if known:
+                        evidence["known_failures"] = known
+                        failures = []
+                return failures, via
+            except (FileNotFoundError, RuntimeError, ValueError) as exc:
                 return None, str(exc)
 
         def _rejected(failures: list[str], via: str, oracle_name: str) -> dict:
@@ -1146,7 +1270,14 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
                     "verified_via": via, "provider_attempts": attempts,
                     "usage": usage, "mode": mode, "_hashes": content_hashes,
                     "_diff": diff_text, "_oracle": oracle_name,
-                    **({"removed_tests": removed_tests} if removed_tests else {})}
+                    **evidence}
+
+        touched = [*evidence.get("removed_tests", []),
+                   *evidence.get("weakened_tests", [])]
+        if strict_tests and touched:
+            return _rejected(
+                ["existing tests were removed or weakened:\n" + "\n".join(touched)],
+                "static", "strict_tests")
 
         test_rels = [rel for rel in changed if graph_mod.is_test_rel(rel)]
         prod_rels = [rel for rel in changed if rel not in test_rels]
@@ -1161,9 +1292,16 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
         if failures:
             oracle_name = ("test_edit_on_unchanged_code"
                            if test_rels and not prod_rels else "pre_existing_tests")
-            if not test_rels and not _repo_has_tests(root):
+            if not test_rels and not verify.has_tests(root):
                 oracle_name = "compile_lint"
-            return _rejected(failures, via, oracle_name)
+            conflicting = _edited_failing_tests(failures, test_rels)
+            if prod_rels and conflicting:
+                evidence["conflicting_tests"] = conflicting
+            # A person accepted the edited tests; they must still all pass.
+            updated = (allow_test_updates and "conflicting_tests" in evidence
+                       and all(f.startswith("tests failed:") for f in failures))
+            if not updated:
+                return _rejected(failures, via, oracle_name)
         model_oracle_rels = [rel for rel in test_rels if rel in new_contents]
         if prod_rels and model_oracle_rels:
             try:
@@ -1184,11 +1322,12 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
                     + item for item in failures
                 ]
                 return _rejected(noted, via, "model_tests")
-            oracle_name = ("pre_existing_tests" if _repo_has_tests(root)
+            oracle_name = ("updated_tests" if "conflicting_tests" in evidence
+                           else "pre_existing_tests" if verify.has_tests(root)
                            else "compile_lint") + "+model_tests_checked"
         elif test_rels:
             oracle_name = "test_edit_on_unchanged_code"
-        elif _repo_has_tests(root):
+        elif verify.has_tests(root):
             oracle_name = "pre_existing_tests"
         else:
             oracle_name = "compile_lint"
@@ -1206,6 +1345,27 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
                     "_diff": diff_text, "_oracle": "vacuous_suite",
                     "_fatal": True}
 
+        measured = None
+        if coverage or min_coverage > 0:
+            try:
+                measured = _measure_coverage(
+                    root, tmp_path, new_contents, sandbox,
+                    tolerate_failures="known_failures" in evidence)
+            except ValueError as exc:
+                measured = {"percent": None, "error": str(exc)}
+            evidence["changed_line_coverage"] = measured
+            if min_coverage > 0 and ("error" in measured or (
+                    measured["percent"] is not None
+                    and measured["percent"] < min_coverage)):
+                detail = measured.get("error") or (
+                    f"tests executed {measured['executed']} of "
+                    f"{measured['changed_lines']} changed lines "
+                    f"({measured['percent']}%, need {min_coverage:g}%); not executed: "
+                    + "; ".join(f"{rel}:{lines}" for rel, lines
+                                in measured.get("missed", {}).items()))
+                return _rejected([f"changed-line coverage: {detail}"], via,
+                                 "changed_line_coverage")
+
         mutant_report = _mutant_probe(
             tmp_path, root, changed, graph, mutant_probe, sandbox, apply)
 
@@ -1220,7 +1380,7 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
                             "files": changed, "provider": provider_used,
                             "provider_attempts": attempts, "usage": usage,
                             "mode": mode}
-                staged[rel] = src.read_bytes()
+                staged[rel] = tested[rel]
         hyp = store.record_hypothesis(
             root, task, changed, content_hashes, verified=True,
             attempts_used=attempt, diff=diff_text, oracle=oracle_name,
@@ -1246,8 +1406,7 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
                   "aux_summary": (None if provider_used == EXTERNAL else
                                   aux_mod.summarize_hypothesis(task, changed)),
                   "provider_attempts": attempts, "usage": usage, "mode": mode}
-        if removed_tests:
-            result["removed_tests"] = removed_tests
+        result.update(evidence)
         if mutant_probe:
             result["mutant_probe"] = mutant_report
             if (mutant_report.get("probed", 0) > 0

@@ -31,19 +31,29 @@ def _error(message: str) -> dict:
 
 def _run_gate(root: Path, task: str, entries: list[dict], diff: bool,
               sandbox: str, apply: bool, mutant_probe: int,
-              allow_empty_oracle: bool) -> dict:
+              allow_empty_oracle: bool, **gates) -> dict:
     base = {"provider": propose.EXTERNAL, "provider_attempts": [], "usage": {},
             "mode": "diff" if diff else "full"}
     report = propose._attempt(
         root, task, entries, diff, sandbox, apply, base, 1,
         graph_mod.index_repo(root), mutant_probe=mutant_probe,
-        allow_empty_oracle=allow_empty_oracle)
+        allow_empty_oracle=allow_empty_oracle, **gates)
     report.pop("_fatal", None)
     if report["ok"]:
         if report["oracle"].startswith("compile_lint"):
             report["warning"] = (
                 "no pre-existing tests: this only proves the change compiles")
-    elif report.get("failures") and "verified_via" in report:
+        elif report.get("changed_line_coverage", {}).get("percent") == 0:
+            report["warning"] = ("no test executed any changed line, so passing "
+                                 "tests say nothing about this change")
+        elif "conflicting_tests" in report:
+            report["warning"] = ("accepted with edited tests: the original "
+                                 "versions of conflicting_tests fail")
+        elif "known_failures" in report:
+            report["warning"] = ("accepted with tests that failed before the "
+                                 "change and still fail")
+    elif (report.get("failures") and "verified_via" in report
+          and report["_oracle"] not in {"strict_tests", "changed_line_coverage"}):
         # Tell "the change broke it" apart from "it was already broken".
         with tempfile.TemporaryDirectory(prefix="proofbraid-base-") as tmp:
             copy = Path(tmp) / "repo"
@@ -53,14 +63,24 @@ def _run_gate(root: Path, task: str, entries: list[dict], diff: bool,
         report["baseline"] = "fail" if failures else "pass"
         if failures:
             report["warning"] = ("the code already fails verification without "
-                                 "this change; fix the baseline first")
+                                 "this change; fix the baseline first, or pass "
+                                 "--allow-known-failures")
+        elif "conflicting_tests" in report:
+            report["warning"] = (
+                "every failing test is in a file this change also edits: either "
+                "an intended behaviour change or a hidden break. A person has "
+                "to read conflicting_tests and decide. "
+                "--allow-test-updates accepts them")
     return report
 
 
 def check_patch(root: Path, patch: str, task: str = "external patch",
                 apply: bool = False, sandbox: str = "local",
                 mutant_probe: int = 0,
-                allow_empty_oracle: bool = False) -> dict:
+                allow_empty_oracle: bool = False, coverage: bool = True,
+                min_coverage: float = 0, strict_tests: bool = False,
+               allow_known_failures: bool = False,
+               allow_test_updates: bool = False) -> dict:
     """Verify a unified diff in a disposable copy; optionally apply it."""
     root = root.resolve()
     if not root.is_dir():
@@ -70,7 +90,10 @@ def check_patch(root: Path, patch: str, task: str = "external patch",
     except ValueError as exc:
         return _error(f"cannot read patch: {exc}")
     report = _run_gate(root, task, entries, True, sandbox, apply, mutant_probe,
-                       allow_empty_oracle)
+                       allow_empty_oracle, coverage=coverage,
+                       min_coverage=min_coverage, strict_tests=strict_tests,
+                       allow_known_failures=allow_known_failures,
+                       allow_test_updates=allow_test_updates)
     hashes = report.pop("_hashes", {})
     diff_text = report.pop("_diff", "")
     oracle = report.pop("_oracle", "")
@@ -121,7 +144,10 @@ def _changed_entries(root: Path, commit: str) -> list[dict]:
 
 
 def check_base(root: Path, ref: str = "HEAD", sandbox: str = "local",
-               mutant_probe: int = 0) -> dict:
+               mutant_probe: int = 0, coverage: bool = True,
+               min_coverage: float = 0, strict_tests: bool = False,
+               allow_known_failures: bool = False,
+               allow_test_updates: bool = False) -> dict:
     """Verify the working tree against the tests of a git ref."""
     root = root.resolve()
     try:
@@ -145,7 +171,11 @@ def check_base(root: Path, ref: str = "HEAD", sandbox: str = "local",
             _git(root, "read-tree", commit, env=env)
             _git(root, "checkout-index", "--all", f"--prefix={tree}/", env=env)
             report = _run_gate(tree, f"changes since {ref}", entries, False,
-                               sandbox, False, mutant_probe, False)
+                               sandbox, False, mutant_probe, False,
+                               coverage=coverage, min_coverage=min_coverage,
+                               strict_tests=strict_tests,
+                               allow_known_failures=allow_known_failures,
+                       allow_test_updates=allow_test_updates)
     except (OSError, ValueError) as exc:
         return _error(str(exc))
     oracle = report.pop("_oracle", "")

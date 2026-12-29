@@ -25,7 +25,7 @@ proofbraid graph <repo>                 print symbols and call edges
 proofbraid vectors <repo>               build local hybrid retrieval shards
 proofbraid retrieve <repo> "task"       show retrieval seeds/neighbors (JSON)
 proofbraid eval retrieve [--budget N]   offline Recall@N on frozen fixtures
-proofbraid propose <repo> "task" [--provider meta|baseten|custom] [--full] [--retry N] [--apply] [--sandbox local|bwrap|modal] [--mutant-probe N]
+proofbraid propose <repo> "task" [--provider meta|baseten|custom] [--full] [--retry N] [--apply] [--sandbox local|bwrap|modal] [--mutant-probe N] [--min-coverage PCT] [--strict-tests]
 proofbraid check <repo> --patch FILE|-   verify any agent's diff, no model call [--apply]
 proofbraid check <repo> --base REF       verify everything changed since a git ref
 proofbraid verify <repo>                run the verification loop directly
@@ -54,8 +54,26 @@ proofbraid check . --base origin/main              # a whole branch, for CI
   untracked) with the merge base of that ref. When production code changed,
   the tests from that commit decide, so editing or deleting a failing test
   does not help. It writes nothing to the repo.
-- `removed_tests` lists tests the change deletes. It is a warning, not a
-  failure: a change that only touches tests can still pass.
+- `changed_line_coverage` says how many of the changed lines the tests
+  executed, and which they missed. A passing suite proves nothing about
+  lines it never ran. `--min-coverage 80` turns it into a gate. It costs a
+  second test run; `--no-coverage` skips it.
+- `removed_tests` and `weakened_tests` list existing tests that the change
+  deletes, skips, or strips of assertions. They are reported, not failed,
+  because a refactor can do this fairly. `--strict-tests` makes them fail.
+- `new_dependencies` lists packages the change adds to the project's
+  manifests, and whether each one is installed.
+- Lint: only findings the change adds count, and only under rules the
+  project configured. A project without a linter config is checked for
+  syntax errors and undefined names alone. Autofix is always off.
+- `conflicting_tests` means every failing test sits in a file the change
+  also edits: an intended behaviour change, or a hidden break. That is a
+  person's decision, so the check fails. After reading them,
+  `--allow-test-updates` accepts, provided the edited tests pass.
+- `--allow-known-failures` accepts failures that also happen without the
+  change. It still rejects when any other test fails, or when the suite
+  cannot finish. Do not use it to check a bug fix. Neither `--allow` flag is
+  offered to agents over MCP.
 - On a failed check, `baseline` says whether the code already failed
   before the change.
 - `--patch` supports edits and new files. Deletions, renames, binaries and
@@ -63,7 +81,23 @@ proofbraid check . --base origin/main              # a whole branch, for CI
   renames of text files.
 
 In GitHub Actions, check out with `fetch-depth: 0`, install the project's
-own dependencies, then run `proofbraid check . --base origin/main`.
+own dependencies, then run
+`proofbraid check . --base origin/main --min-coverage 80 --strict-tests`.
+
+### New dependencies
+
+Models invent package names, and an attacker can register an invented name.
+A new third party import is therefore accepted only when:
+
+- the project already declared the package before the change, or
+- the change declares it **and** it is installed here, so the tests could
+  really use it. Check that it is the package you want before installing it.
+
+An import inside `try: ... except ImportError:` may be undeclared, but it must
+be installed to be checked. Declarations are read from `pyproject.toml`
+(PEP 621, PEP 735, Poetry, uv, PDM), `setup.cfg`, `setup.py`, `tox.ini`,
+requirements files and inline script metadata (PEP 723). PyPI is never
+queried: a name existing there does not make it safe.
 
 ## What `propose` does
 
@@ -231,7 +265,7 @@ message per line) that exposes seven tools with risk split:
   propose only (never writes the real repo). Diff/SEARCH-REPLACE default;
   `full: true` opts into full files. Missing args return tool `isError`
   messages the model can fix.
-- `check_change(repo_path, patch? | base?, task?)`: verify a change the
+- `check_change(repo_path, patch? | base?, task?, min_coverage?, strict_tests?)`: verify a change the
   agent wrote itself, as a diff or as edits already on disk; no model call
 - `apply_verified_change(repo_path, hypothesis_id)`: destructive apply of a
   previously verified hypothesis (separate tool, annotated destructive).
@@ -292,7 +326,16 @@ the repo. They are not configured or tested live. Verification runs locally, and
   added or edited. When production files change, every pre-existing
   test/hook path is reset for the acceptance run first. Test-only edits
   can land when they pass against the current code. New bare calls and
-  imports in production files must resolve, so a change that adds a new
-  third party dependency is rejected.
+  imports in production files must resolve, or name a declared dependency.
+- Changed-line coverage does not see code that runs only in a subprocess
+  started by a test, and it counts lines the change's own tests execute.
+  Executed is not the same as asserted; `--mutant-probe` helps there.
+- `weakened_tests` is a static count of assertions. It also flags tests that
+  moved their assertions into a helper, and it misses a test whose expected value
+  was changed, although such a test still cannot rescue a production change.
+- Pytest plugins load only when the project declares them, so an unrelated
+  plugin on the machine cannot change the result.
+- On Python 3.10, reading `pyproject.toml` needs pip in the environment,
+  because `tomllib` arrived in 3.11.
 - Repos with a `src/` directory are tested with the copy's `src` first on
   `PYTHONPATH`, so an editable install cannot hide a broken change.
