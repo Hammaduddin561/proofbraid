@@ -213,7 +213,7 @@ class TestDiffMode(unittest.TestCase):
         new_file_diff = (
             "--- /dev/null\n+++ b/new.py\n@@ -0,0 +1 @@\n+value = 1\n")
         self.assertEqual(propose_mod.apply_unified_diff("", new_file_diff),
-                         "value = 1")
+                         "value = 1\n")
         deletion = "--- a/old.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-value = 1\n"
         with self.assertRaisesRegex(ValueError, "deletion"):
             propose_mod.apply_unified_diff("value = 1\n", deletion)

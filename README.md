@@ -26,6 +26,8 @@ proofbraid vectors <repo>               build local hybrid retrieval shards
 proofbraid retrieve <repo> "task"       show retrieval seeds/neighbors (JSON)
 proofbraid eval retrieve [--budget N]   offline Recall@N on frozen fixtures
 proofbraid propose <repo> "task" [--provider meta|baseten|custom] [--full] [--retry N] [--apply] [--sandbox local|bwrap|modal] [--mutant-probe N]
+proofbraid check <repo> --patch FILE|-   verify any agent's diff, no model call [--apply]
+proofbraid check <repo> --base REF       verify everything changed since a git ref
 proofbraid verify <repo>                run the verification loop directly
 proofbraid hypotheses <repo>            list recorded hypotheses
 proofbraid evictions <repo>             list superseded verified hypotheses
@@ -34,7 +36,36 @@ proofbraid daemon <repo> [--once]       surgical reindex on file change
 proofbraid mcp                          run the MCP server on stdio
 ```
 
-What `propose` does:
+## Check a change from any agent
+
+`proofbraid check` puts code written by Claude Code, Cursor, Codex or a
+person through the same gate as `propose`. It calls no model and needs no
+key. It exits 0 on a pass and 1 on a failure, and prints a JSON report.
+
+```bash
+git diff > change.patch
+proofbraid check . --patch change.patch            # dry run, on a clean tree
+proofbraid check . --patch change.patch --apply    # apply after a verified pass
+proofbraid check . --base HEAD                     # the agent already edited files
+proofbraid check . --base origin/main              # a whole branch, for CI
+```
+
+- `--base` compares the files on disk (committed, uncommitted and
+  untracked) with the merge base of that ref. When production code changed,
+  the tests from that commit decide, so editing or deleting a failing test
+  does not help. It writes nothing to the repo.
+- `removed_tests` lists tests the change deletes. It is a warning, not a
+  failure: a change that only touches tests can still pass.
+- On a failed check, `baseline` says whether the code already failed
+  before the change.
+- `--patch` supports edits and new files. Deletions, renames, binaries and
+  mode changes are rejected with a reason; `--base` handles deletions and
+  renames of text files.
+
+In GitHub Actions, check out with `fetch-depth: 0`, install the project's
+own dependencies, then run `proofbraid check . --base origin/main`.
+
+## What `propose` does
 
 1. It retrieves spans by fusing lexical matches with local vector
    similarity (RRF, k=60), expands reverse dependents then callees/callers,
@@ -191,7 +222,7 @@ preset.
 
 MCP (Model Context Protocol) is the open standard that lets AI agents call
 outside tools. `proofbraid mcp` runs a stdio MCP server (JSON-RPC 2.0, one
-message per line) that exposes six tools with risk split:
+message per line) that exposes seven tools with risk split:
 
 - `index_repository(repo_path)`: index a repo, report files and symbols
 - `get_graph(repo_path, query?, limit?)`: search/list symbols and call edges
@@ -200,8 +231,13 @@ message per line) that exposes six tools with risk split:
   propose only (never writes the real repo). Diff/SEARCH-REPLACE default;
   `full: true` opts into full files. Missing args return tool `isError`
   messages the model can fix.
+- `check_change(repo_path, patch? | base?, task?)`: verify a change the
+  agent wrote itself, as a diff or as edits already on disk; no model call
 - `apply_verified_change(repo_path, hypothesis_id)`: destructive apply of a
-  previously verified hypothesis (separate tool, annotated destructive)
+  previously verified hypothesis (separate tool, annotated destructive).
+  Nothing is written unless every resulting file is byte for byte what was
+  verified, and hypotheses accepted without any tests are refused. Changes
+  to other files since verification are not detected
 - `list_hypotheses(repo_path)`: the recorded hypotheses
 
 Point an agent at it by using `proofbraid mcp` as the stdio command, for
@@ -256,4 +292,7 @@ the repo. They are not configured or tested live. Verification runs locally, and
   added or edited. When production files change, every pre-existing
   test/hook path is reset for the acceptance run first. Test-only edits
   can land when they pass against the current code. New bare calls and
-  imports in production files must resolve.
+  imports in production files must resolve, so a change that adds a new
+  third party dependency is rejected.
+- Repos with a `src/` directory are tested with the copy's `src` first on
+  `PYTHONPATH`, so an editable install cannot hide a broken change.

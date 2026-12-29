@@ -62,6 +62,11 @@ def _ro_bind_pairs() -> list[str]:
 
 def build_bwrap_command(repo_copy: Path, inner: list[str]) -> list[str]:
     """Fail-closed bubblewrap argv: unshare-all, no net, clearenv, bind repo."""
+    extra_env = [
+        arg for key, value in
+        verify_mod.test_import_path(repo_copy, "/repo").items()
+        for arg in ("--setenv", key, value)
+    ]
     return [
         "bwrap",
         "--unshare-all",
@@ -78,6 +83,7 @@ def build_bwrap_command(repo_copy: Path, inner: list[str]) -> list[str]:
         "--setenv", "LANG", "C.UTF-8",
         "--setenv", "PYTHONDONTWRITEBYTECODE", "1",
         "--setenv", "PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1",
+        *extra_env,
         "--",
         *inner,
     ]

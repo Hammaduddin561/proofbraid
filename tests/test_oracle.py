@@ -187,7 +187,7 @@ class OracleCase(unittest.TestCase):
 
         math_fix = self.calc.replace(
             "def add(a, b):\n    \"\"\"Return the sum of a and b.\"\"\"\n    " + BUG,
-            "import math\n\ndef add(a, b):\n    \"\"\"Return the sum of a and b.\"\"\"\n"
+            "import math\n\n\ndef add(a, b):\n    \"\"\"Return the sum of a and b.\"\"\"\n"
             "    return math.floor(a + b)",
         )
         report = self._run({"files": [{"path": "calc.py", "content": math_fix}]})

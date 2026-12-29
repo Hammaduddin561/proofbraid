@@ -93,17 +93,40 @@ DIFF_SYSTEM_PROMPT = (
 EDIT_WINDOW_RADIUS = 10
 MUTANT_PROBE_DEFAULT = 3
 
+# Provider label for changes that came from outside Proofbraid (``check``).
+EXTERNAL = "external"
+
+
+def split_lines(text: str) -> list[str]:
+    """Lines with their endings, split only on CRLF, LF and CR.
+
+    ``str.splitlines`` also splits on form feeds and Unicode separators,
+    which would silently rewrite those characters as newlines.
+    """
+    return re.findall(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+", text)
+
+
+def _bodies(lines: list[str]) -> list[str]:
+    return [line.rstrip("\r\n") for line in lines]
+
 
 def _parse_hunk_body(lines: list[str], start: int
-                     ) -> tuple[list[tuple[str, str]], int, int, int]:
-    """Parse hunk body lines. Returns (ops, next_index, old_count, new_count)."""
+                     ) -> tuple[list[tuple[str, str]], int, int, int, bool]:
+    """Parse hunk body lines.
+
+    Returns (ops, next_index, old_count, new_count, no_final_newline). The
+    flag is set when the new side ends with git's no-newline marker.
+    """
     ops: list[tuple[str, str]] = []
     pos = start
     seen_old = 0
     seen_new = 0
+    no_final_newline = False
     while pos < len(lines) and not lines[pos].startswith("@@"):
         line = lines[pos]
         if line == "\\ No newline at end of file":
+            if ops and ops[-1][0] in " +":
+                no_final_newline = True
             pos += 1
             continue
         if not line or line[0] not in " +-":
@@ -115,7 +138,7 @@ def _parse_hunk_body(lines: list[str], start: int
         if marker in " +":
             seen_new += 1
         pos += 1
-    return ops, pos, seen_old, seen_new
+    return ops, pos, seen_old, seen_new, no_final_newline
 
 
 def _find_hunk_anchor(source: list[str], old_lines: list[str],
@@ -244,7 +267,7 @@ def apply_unified_diff(original: str, diff: str) -> str:
     """
     if not isinstance(diff, str):
         raise ValueError("diff must be text")
-    lines = diff.splitlines()
+    lines = _bodies(split_lines(diff))
     if (len(lines) < 3 or not lines[0].startswith("--- ")
             or not lines[1].startswith("+++ ")):
         raise ValueError("missing or malformed file headers")
@@ -262,8 +285,12 @@ def apply_unified_diff(original: str, diff: str) -> str:
         if old_name != new_name:
             raise ValueError("file headers refer to different paths")
 
-    source = original.splitlines()
-    result: list[str] = []
+    raw_source = split_lines(original)
+    source = _bodies(raw_source)
+    newline = "\r\n" if "\r\n" in original else (
+        "\r" if "\r" in original and "\n" not in original else "\n")
+    result: list[str] = []  # lines with their endings
+    no_final_newline = False
     source_pos = 0
     line_pos = 2
     last_anchor = -1
@@ -281,7 +308,8 @@ def apply_unified_diff(original: str, diff: str) -> str:
                 or int(match.group(3)) < (1 if new_count else 0)):
             raise ValueError("invalid hunk line position")
 
-        ops, line_pos, seen_old, seen_new = _parse_hunk_body(lines, line_pos + 1)
+        ops, line_pos, seen_old, seen_new, no_final_newline = _parse_hunk_body(
+            lines, line_pos + 1)
         if seen_old != old_count or seen_new != new_count:
             raise ValueError("hunk line counts do not match the header")
 
@@ -292,28 +320,31 @@ def apply_unified_diff(original: str, diff: str) -> str:
         anchor = _find_hunk_anchor(source, old_lines, source_pos, hinted)
         if anchor < last_anchor:
             raise ValueError("hunks are not in ascending order")
-        result.extend(source[source_pos:anchor])
+        result.extend(raw_source[source_pos:anchor])
         source_pos = anchor
         for marker, text in ops:
             if marker in " -":
                 if source_pos >= len(source) or source[source_pos] != text:
                     reason = "context line" if marker == " " else "removed line"
                     raise ValueError(f"{reason} does not match the source")
+                if marker == " ":
+                    result.append(raw_source[source_pos])
                 source_pos += 1
-            if marker != "-":
-                result.append(text)
+            else:
+                result.append(text + newline)
         last_anchor = anchor
         hunk_count += 1
 
     if not hunk_count:
         raise ValueError("diff contains no hunks")
-    result.extend(source[source_pos:])
-    newline = "\r\n" if "\r\n" in original else (
-        "\r" if "\r" in original and "\n" not in original else "\n")
-    updated = newline.join(result)
-    if original.endswith(("\n", "\r")):
-        updated += newline
-    return updated
+    at_end = source_pos == len(source)
+    result.extend(raw_source[source_pos:])
+    # A line that was last without an ending needs one if text now follows it.
+    result = [line if line.endswith(("\n", "\r")) else line + newline
+              for line in result[:-1]] + result[-1:]
+    if at_end and no_final_newline and result:
+        result[-1] = result[-1].rstrip("\r\n")
+    return "".join(result)
 
 
 def _copy_ignore(directory: str, names: list[str]) -> set[str]:
@@ -667,31 +698,59 @@ def build_retry_prompt(prompt: str, error: str, diff: bool,
 DIFF_STORE_LIMIT = 100_000
 
 
-def _unified_diff(root: Path, contents: dict[str, str]) -> str:
+def _unified_diff(root: Path, contents: dict[str, str | None]) -> str:
     """Unified diff of a proposal against the real repo, capped for storage."""
     chunks = []
     for rel in sorted(contents):
         src = contained_path(root, rel)
         old = ""
         if src is not None and src.is_file():
-            old = src.read_text(encoding="utf-8", errors="replace")
-        chunks.append("".join(difflib.unified_diff(
-            old.splitlines(keepends=True),
-            contents[rel].splitlines(keepends=True),
-            fromfile=f"a/{rel}",
-            tofile=f"b/{rel}",
-        )))
+            old = src.read_bytes().decode("utf-8", errors="replace")
+        new = contents[rel]
+        for line in difflib.unified_diff(
+                split_lines(old), split_lines(new or ""),
+                fromfile=f"a/{rel}",
+                tofile="/dev/null" if new is None else f"b/{rel}"):
+            chunks.append(line)
+            if not line.endswith(("\n", "\r")):
+                chunks.append("\n\\ No newline at end of file\n")
     text = "".join(chunks)
     if len(text) <= DIFF_STORE_LIMIT:
         return text
     return text[:DIFF_STORE_LIMIT] + "\n...[diff truncated]\n"
 
 
-def _content_hashes(contents: dict[str, str]) -> dict[str, str]:
+def _content_hashes(contents: dict[str, str | None]) -> dict[str, str]:
     return {
         rel: hashlib.sha256(text.encode("utf-8")).hexdigest()
-        for rel, text in contents.items()
+        for rel, text in contents.items() if text is not None
     }
+
+
+def _commit_files(root: Path, updates: dict[str, bytes]) -> None:
+    """Write every file or none: roll back if any write fails."""
+    targets: list[tuple[Path, bytes, bytes | None]] = []
+    for rel, data in updates.items():
+        dest = contained_path(root, rel)
+        if dest is None:
+            raise ValueError(f"refusing to write outside the repo: {rel}")
+        targets.append((dest, data, dest.read_bytes() if dest.is_file() else None))
+    done: list[tuple[Path, bytes | None]] = []
+    try:
+        for dest, data, before in targets:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            done.append((dest, before))
+            dest.write_bytes(data)
+    except OSError:
+        for dest, before in reversed(done):
+            try:
+                if before is None:
+                    dest.unlink(missing_ok=True)
+                else:
+                    dest.write_bytes(before)
+            except OSError:
+                pass  # keep restoring the rest; the original error is raised
+        raise
 
 
 def _repo_has_tests(root: Path) -> bool:
@@ -717,10 +776,21 @@ def _quarantine_tests(real_root: Path, tmp_path: Path, rels: list[str]) -> None:
             dest.unlink()
 
 
-def _restore_tests(tmp_path: Path, contents: dict[str, str], rels: list[str]) -> None:
+def _stage(tmp_path: Path, rel: str, text: str | None) -> None:
+    """Write one proposed file into the copy; ``None`` deletes it."""
+    if text is not None:
+        _write_inside(tmp_path, rel, text.encode("utf-8"))
+        return
+    target = contained_path(tmp_path, rel)
+    if target is not None:
+        target.unlink(missing_ok=True)
+
+
+def _restore_tests(tmp_path: Path, contents: dict[str, str | None],
+                   rels: list[str]) -> None:
     for rel in rels:
         if rel in contents:
-            _write_inside(tmp_path, rel, contents[rel].encode("utf-8"))
+            _stage(tmp_path, rel, contents[rel])
 
 
 def _oracle_quarantine_rels(real_root: Path, changed: list[str],
@@ -742,7 +812,9 @@ def _oracle_quarantine_rels(real_root: Path, changed: list[str],
 
 
 def _entry_format(entry: dict) -> str:
-    """Detect per-file edit format: diff | edits | content."""
+    """Detect per-file edit format: delete | diff | edits | content."""
+    if entry.get("delete") is True:
+        return "delete"
     if isinstance(entry.get("edits"), list):
         return "edits"
     if isinstance(entry.get("diff"), str):
@@ -752,9 +824,14 @@ def _entry_format(entry: dict) -> str:
     return "unknown"
 
 
-def _apply_entry(original: str, entry: dict, prefer_diff: bool) -> str:
-    """Materialize one file entry into new contents."""
+def _apply_entry(original: str, entry: dict, prefer_diff: bool,
+                 allow_delete: bool = False) -> str | None:
+    """Materialize one file entry into new contents (None = deleted)."""
     kind = _entry_format(entry)
+    if kind == "delete":
+        if not allow_delete:
+            raise ValueError("file deletion is not supported")
+        return None
     if kind == "edits":
         return apply_search_replace(original, entry["edits"])
     if kind == "diff":
@@ -767,26 +844,46 @@ def _apply_entry(original: str, entry: dict, prefer_diff: bool) -> str:
     raise ValueError("entry needs diff, edits, or content")
 
 
+def _test_names(text: str) -> set[str]:
+    """Test functions in one file, as ``name`` or ``Class.name``."""
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return set()
+    funcs = (ast.FunctionDef, ast.AsyncFunctionDef)
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, funcs) and node.name.startswith("test"):
+            names.add(node.name)
+        elif isinstance(node, ast.ClassDef):
+            names.update(f"{node.name}.{item.name}" for item in node.body
+                         if isinstance(item, funcs)
+                         and item.name.startswith("test"))
+    return names
+
+
 def _count_collected_tests(root: Path) -> int:
     """Cheap count of unittest/pytest-style test functions in the tree."""
     total = 0
     for path in graph_mod.iter_python_files(root):
-        rel = path.relative_to(root).as_posix()
-        if not graph_mod.is_test_rel(rel):
-            continue
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
-        except (OSError, SyntaxError, ValueError):
-            continue
-        for node in tree.body:
-            if isinstance(node, ast.FunctionDef) and node.name.startswith("test_"):
-                total += 1
-            elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
-                for item in node.body:
-                    if (isinstance(item, ast.FunctionDef)
-                            and item.name.startswith("test_")):
-                        total += 1
+        if graph_mod.is_test_rel(path.relative_to(root).as_posix()):
+            total += len(_test_names(
+                path.read_text(encoding="utf-8", errors="replace")))
     return total
+
+
+def _removed_tests(root: Path, contents: dict[str, str | None]) -> list[str]:
+    """Tests that exist now but not after the change (moves are not removals)."""
+    before: set[str] = set()
+    after: set[str] = set()
+    for rel, text in contents.items():
+        if not rel.endswith(".py") or not graph_mod.is_test_rel(rel):
+            continue
+        src = contained_path(root, rel)
+        if src is not None and src.is_file():
+            before |= _test_names(src.read_text(encoding="utf-8", errors="replace"))
+        after |= _test_names(text or "")
+    return sorted(before - after)
 
 
 def _mutant_probe(tmp_path: Path, root: Path, changed: list[str],
@@ -886,7 +983,7 @@ def _mutant_probe(tmp_path: Path, root: Path, changed: list[str],
             probed += 1
             try:
                 failures, _via = sandbox_mod.verify_in_sandbox(
-                    tmp_path, sandbox="local", lint_paths=[rel], apply=False)
+                    tmp_path, sandbox=sandbox, lint_paths=[rel], apply=apply)
             except (FileNotFoundError, RuntimeError, ValueError):
                 failures = ["sandbox error"]
             if failures:
@@ -896,59 +993,57 @@ def _mutant_probe(tmp_path: Path, root: Path, changed: list[str],
     return {"probed": probed, "killed": killed, "rate": rate}
 
 
-def apply_verified_hypothesis(root: Path, hypothesis_id: str) -> dict:
+def apply_verified_hypothesis(root: Path, hypothesis_id: str,
+                              allow_empty_oracle: bool = False) -> dict:
     """Apply a previously verified hypothesis's stored diff to the real repo.
 
     Used by MCP ``apply_verified_change`` so dry-run propose and apply are
-    separate tools (one risk level each).
+    separate tools (one risk level each). Each resulting file must hash to
+    exactly the bytes that were verified; otherwise nothing is written.
     """
+    from . import patch as patch_mod
+
     root = root.resolve()
     hyps = store.load_hypotheses(root)
     hyp = next((h for h in hyps if h.id == hypothesis_id), None)
     if hyp is None:
         return {"ok": False, "error": f"unknown hypothesis {hypothesis_id!r}"}
+
+    def refuse(error: str) -> dict:
+        return {"ok": False, "applied": False, "error": error,
+                "hypothesis": hypothesis_id}
+
     if not hyp.verified:
-        return {"ok": False,
-                "error": f"hypothesis {hypothesis_id!r} is not verified"}
-    if not hyp.diff:
-        return {"ok": False,
-                "error": f"hypothesis {hypothesis_id!r} has no stored diff"}
-    # Split the combined unified diff back into per-file chunks.
-    chunks: dict[str, list[str]] = {}
-    current: str | None = None
-    for line in hyp.diff.splitlines(keepends=True):
-        if line.startswith("--- a/") or line.startswith("--- "):
-            path_part = line[4:].split("\t", 1)[0].strip()
-            if path_part.startswith("a/"):
-                path_part = path_part[2:]
-            current = path_part
-            chunks.setdefault(current, []).append(line)
-        elif current is not None:
-            chunks[current].append(line)
-    written = []
+        return refuse(f"hypothesis {hypothesis_id!r} is not verified")
+    if hyp.oracle.startswith("compile_lint") and not allow_empty_oracle:
+        return refuse("vacuous oracle: this hypothesis was accepted without "
+                      "any pre-existing tests; add tests and verify again")
+    updates: dict[str, bytes] = {}
     try:
-        for rel, lines in chunks.items():
-            if _real_path_blocked(root, rel):
-                return {"ok": False, "error": f"unsafe path in hypothesis: {rel}",
-                        "hypothesis": hypothesis_id}
+        diffs = {entry["path"]: entry["diff"]
+                 for entry in patch_mod.split_patch(hyp.diff)} if hyp.diff else {}
+        if not set(diffs) <= set(hyp.files):
+            return refuse("stored diff touches files the hypothesis does not list")
+        for rel in hyp.files:
             dest = contained_path(root, rel)
             if dest is None:
-                return {"ok": False, "error": f"unsafe path in hypothesis: {rel}",
-                        "hypothesis": hypothesis_id}
-            original = dest.read_text(encoding="utf-8") if dest.is_file() else ""
-            updated = apply_unified_diff(original, "".join(lines))
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(updated, encoding="utf-8")
-            written.append(rel)
-    except (OSError, ValueError) as exc:
-        return {"ok": False, "error": f"could not apply hypothesis: {exc}",
-                "hypothesis": hypothesis_id, "files": written}
-    graph_mod.save_graph(graph_mod.index_repo(root))
-    refreshed = graph_mod.load_graph(root)
-    if refreshed is not None:
-        _refresh_vectors(refreshed)
+                return refuse(f"unsafe path in hypothesis: {rel}")
+            original = dest.read_bytes().decode("utf-8") if dest.is_file() else ""
+            updated = (apply_unified_diff(original, diffs[rel])
+                       if rel in diffs else original).encode("utf-8")
+            if hashlib.sha256(updated).hexdigest() != hyp.hashes.get(rel):
+                return refuse(f"{rel} changed since verification; the result "
+                              "would not match the verified bytes. Verify again")
+            updates[rel] = updated
+        _commit_files(root, updates)
+    except (OSError, UnicodeError, ValueError) as exc:
+        return refuse(f"could not apply hypothesis (repo changed since "
+                      f"verification?): {exc}")
+    graph = graph_mod.index_repo(root)
+    graph_mod.save_graph(graph)
+    _refresh_vectors(graph)
     return {"ok": True, "applied": True, "hypothesis": hypothesis_id,
-            "files": written}
+            "files": list(updates)}
 
 
 def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
@@ -981,7 +1076,7 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
         tmp_path = Path(tmp) / "repo"
         shutil.copytree(root, tmp_path, ignore=_copy_ignore)
         changed = []
-        new_contents: dict[str, str] = {}
+        new_contents: dict[str, str | None] = {}
         for entry in files:
             rel = entry.get("path", "") if isinstance(entry, dict) else ""
             label = rel if isinstance(rel, str) and rel else "<unknown>"
@@ -1005,7 +1100,9 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
             try:
                 original = (target.read_bytes().decode("utf-8")
                             if target.exists() else "")
-                new_contents[rel] = _apply_entry(original, entry, prefer_diff=diff)
+                new_contents[rel] = _apply_entry(
+                    original, entry, prefer_diff=diff,
+                    allow_delete=provider_used == EXTERNAL)
             except (OSError, UnicodeError, ValueError) as exc:
                 return {"ok": False,
                         "error": f"{err_prefix} for {rel}: {exc}",
@@ -1013,7 +1110,7 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
                         "usage": usage, "mode": mode}
         for rel, content in new_contents.items():
             try:
-                _write_inside(tmp_path, rel, content.encode("utf-8"))
+                _stage(tmp_path, rel, content)
             except (OSError, ValueError) as exc:
                 return {"ok": False,
                         "error": f"malformed proposal for {rel}: {exc}",
@@ -1022,7 +1119,9 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
             changed.append(rel)
         diff_text = _unified_diff(root, new_contents)
         content_hashes = _content_hashes(new_contents)
-        unresolved = graph_mod.unresolved_references(root, graph, new_contents)
+        removed_tests = _removed_tests(root, new_contents)
+        unresolved = graph_mod.unresolved_references(
+            root, graph, {rel: text or "" for rel, text in new_contents.items()})
         if unresolved:
             return {"ok": False, "verified": False, "files": changed,
                     "failures": unresolved, "provider": provider_used,
@@ -1046,7 +1145,8 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
                     "failures": failures, "provider": provider_used,
                     "verified_via": via, "provider_attempts": attempts,
                     "usage": usage, "mode": mode, "_hashes": content_hashes,
-                    "_diff": diff_text, "_oracle": oracle_name}
+                    "_diff": diff_text, "_oracle": oracle_name,
+                    **({"removed_tests": removed_tests} if removed_tests else {})}
 
         test_rels = [rel for rel in changed if graph_mod.is_test_rel(rel)]
         prod_rels = [rel for rel in changed if rel not in test_rels]
@@ -1109,30 +1209,26 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
         mutant_report = _mutant_probe(
             tmp_path, root, changed, graph, mutant_probe, sandbox, apply)
 
-        staged: list[tuple[Path, Path]] = []
+        staged: dict[str, bytes] = {}
         if apply:
             for rel in changed:
                 src = contained_path(tmp_path, rel)
-                dest = contained_path(root, rel)
-                if src is None or dest is None or not src.is_file():
+                if (src is None or not src.is_file()
+                        or contained_path(root, rel) is None):
                     return {"ok": False, "verified": True, "applied": False,
                             "error": f"refusing to write outside the repo: {rel}",
                             "files": changed, "provider": provider_used,
                             "provider_attempts": attempts, "usage": usage,
                             "mode": mode}
-                staged.append((src, dest))
+                staged[rel] = src.read_bytes()
         hyp = store.record_hypothesis(
             root, task, changed, content_hashes, verified=True,
             attempts_used=attempt, diff=diff_text, oracle=oracle_name,
         )
         if apply:
             try:
-                staged_bytes = [(dest, src.read_bytes()) for src, dest in staged]
-                for dest, _data in staged_bytes:
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                for dest, data in staged_bytes:
-                    dest.write_bytes(data)
-            except OSError as exc:
+                _commit_files(root, staged)
+            except (OSError, ValueError) as exc:
                 return {"ok": False, "verified": True, "applied": False,
                         "error": f"could not apply change: {exc}",
                         "files": changed, "hypothesis": hyp.id,
@@ -1146,8 +1242,12 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
         result = {"ok": True, "verified": True, "files": changed,
                   "hypothesis": hyp.id, "applied": apply, "oracle": oracle_name,
                   "provider": provider_used, "verified_via": via,
-                  "aux_summary": aux_mod.summarize_hypothesis(task, changed),
+                  # Checking someone else's patch never calls a model.
+                  "aux_summary": (None if provider_used == EXTERNAL else
+                                  aux_mod.summarize_hypothesis(task, changed)),
                   "provider_attempts": attempts, "usage": usage, "mode": mode}
+        if removed_tests:
+            result["removed_tests"] = removed_tests
         if mutant_probe:
             result["mutant_probe"] = mutant_report
             if (mutant_report.get("probed", 0) > 0

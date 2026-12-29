@@ -75,6 +75,16 @@ def _run(cmd: list[str], cwd: Path, timeout: int = 120,
         return 1, f"command not found: {exc.filename}"
 
 
+def test_import_path(root: Path, prefix: str) -> dict[str, str]:
+    """PYTHONPATH that makes ``src/`` layouts import the copy under test.
+
+    Without it, an editable install of the target repo would resolve to the
+    real checkout, and the tests would pass against code that is not the
+    proposal.
+    """
+    return {"PYTHONPATH": f"{prefix}/src"} if (root / "src").is_dir() else {}
+
+
 def _lint_targets(root: Path, lint_paths: list[str] | None) -> list[str] | None:
     """Files to lint, or None when the caller asked to lint and none qualify.
 
@@ -131,7 +141,8 @@ def verify_repo(root: Path, lint_paths: list[str] | None = None) -> list[str]:
         # Disable plugin autoload so a leftover host plugin cannot rewrite
         # outcomes. Repo conftest.py still loads when present; propose
         # quarantines oracle hooks during the acceptance pass.
-        test_env = scrubbed_env({"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"})
+        test_env = scrubbed_env({"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+                                 **test_import_path(root, str(root))})
         if importlib.util.find_spec("pytest"):
             code, out = _run(
                 [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"],

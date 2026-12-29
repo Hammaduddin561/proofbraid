@@ -18,6 +18,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from . import __version__
+from . import check as check_mod
 from . import graph as graph_mod
 from . import propose as propose_mod
 from . import store, verify
@@ -132,6 +133,31 @@ def _propose_change(args: dict) -> tuple[dict, bool]:
     return report, failed
 
 
+def _check_change(args: dict) -> tuple[dict, bool]:
+    """Verify a patch or the working tree. Never writes repo files."""
+    repo = _repo(args)
+    if repo is None:
+        return _tool_error(
+            "Missing required argument repo_path. "
+            "Pass an absolute path to the git checkout.")
+    patch, base = args.get("patch"), args.get("base")
+    if (patch is None) == (base is None):
+        return _tool_error(
+            "Pass exactly one of patch (a unified diff) or base (a git ref "
+            "such as HEAD, to check edits already on disk).")
+    value = patch if base is None else base
+    if not isinstance(value, str) or not value.strip():
+        return _tool_error("patch and base must be non-empty strings.")
+    if base is not None:
+        report = check_mod.check_base(repo, base)
+    else:
+        task = args.get("task")
+        report = check_mod.check_patch(
+            repo, patch, task=task if isinstance(task, str) and task.strip()
+            else "external patch")
+    return report, report.get("ok") is False
+
+
 def _apply_verified_change(args: dict) -> tuple[dict, bool]:
     repo = _repo(args)
     if repo is None:
@@ -224,10 +250,29 @@ TOOLS = {
         ),
         _ANN_PROPOSE,
     ),
+    "check_change": (
+        _check_change,
+        "Verify a change you wrote yourself; no model is called. Pass patch "
+        "(a unified diff, not yet applied) to get a hypothesis id for "
+        "apply_verified_change, or base (a git ref, e.g. HEAD) to check "
+        "edits already on disk against that ref's original tests. Editing "
+        "or deleting a failing test does not make the check pass.",
+        lambda: _schema(
+            repo_path=dict(_REPO),
+            patch={"type": "string", "required": False,
+                   "description": "unified diff, as printed by git diff"},
+            base={"type": "string", "required": False,
+                  "description": "git ref to compare the working tree with"},
+            task={"type": "string", "required": False,
+                  "description": "short label stored with the hypothesis"},
+        ),
+        _ANN_PROPOSE,
+    ),
     "apply_verified_change": (
         _apply_verified_change,
         "Apply a previously verified hypothesis to the real repository. "
-        "Destructive. Pass hypothesis_id from a successful propose_change. "
+        "Destructive. Pass hypothesis_id from a successful propose_change "
+        "or check_change. "
         "Never call this for exploration.",
         lambda: _schema(
             repo_path=dict(_REPO),

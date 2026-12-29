@@ -4,6 +4,7 @@ Usage:
     python3 -m proofbraid index <repo>
     python3 -m proofbraid graph <repo>
     python3 -m proofbraid verify <repo>
+    python3 -m proofbraid check <repo> (--patch FILE | --base REF) [--apply]
     python3 -m proofbraid propose <repo> "task description" [--full] [--retry N] [--apply]
     python3 -m proofbraid retrieve <repo> "task description"
     python3 -m proofbraid eval retrieve [--budget N]
@@ -77,6 +78,32 @@ def _cmd_propose(args) -> int:
         mutant_probe=getattr(args, "mutant_probe", 0) or 0,
         allow_empty_oracle=getattr(args, "allow_empty_oracle", False),
     )
+    print(json.dumps(report, indent=2))
+    return 0 if report.get("ok") else 1
+
+
+def _cmd_check(args) -> int:
+    from proofbraid import check as check_mod  # noqa: E402
+    if args.base is not None:
+        if args.apply:
+            print("--apply needs --patch: --base checks files already on disk",
+                  file=sys.stderr)
+            return 2
+        report = check_mod.check_base(
+            Path(args.repo), args.base, sandbox=args.sandbox,
+            mutant_probe=args.mutant_probe)
+    else:
+        try:
+            data = (sys.stdin.buffer.read() if args.patch == "-"
+                    else Path(args.patch).read_bytes())
+            patch = data.decode("utf-8")
+        except (OSError, UnicodeError) as exc:
+            print(f"cannot read patch: {exc}", file=sys.stderr)
+            return 2
+        report = check_mod.check_patch(
+            Path(args.repo), patch, task=args.task, apply=args.apply,
+            sandbox=args.sandbox, mutant_probe=args.mutant_probe,
+            allow_empty_oracle=args.allow_empty_oracle)
     print(json.dumps(report, indent=2))
     return 0 if report.get("ok") else 1
 
@@ -193,6 +220,26 @@ def build_parser() -> argparse.ArgumentParser:
                    help="allow --apply when no pre-existing tests exist "
                         "(default: refuse vacuous compile_lint applies)")
     p.set_defaults(func=_cmd_propose)
+
+    p = sub.add_parser("check",
+                       help="verify a change written by any agent or person "
+                            "(no model call, no key)")
+    p.add_argument("repo")
+    source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument("--patch", metavar="FILE",
+                        help="unified diff to verify; - reads stdin")
+    source.add_argument("--base", metavar="REF",
+                        help="verify everything changed since this git ref, "
+                             "uncommitted work included, against its tests")
+    p.add_argument("--task", default="external patch",
+                   help="label stored with the hypothesis (--patch only)")
+    p.add_argument("--apply", action="store_true",
+                   help="apply the patch after a verified pass (--patch only)")
+    p.add_argument("--sandbox", default="local", choices=["local", "bwrap"])
+    p.add_argument("--mutant-probe", type=int, default=0, metavar="N")
+    p.add_argument("--allow-empty-oracle", action="store_true",
+                   help="allow --apply when no pre-existing tests exist")
+    p.set_defaults(func=_cmd_check)
 
     p = sub.add_parser("retrieve",
                        help="show which symbols a task would retrieve "
