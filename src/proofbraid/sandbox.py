@@ -42,20 +42,26 @@ def bwrap_available() -> bool:
 
 
 def _ro_bind_pairs() -> list[str]:
-    """Read-only host binds needed to run the current Python inside bwrap."""
+    """Read-only host binds needed to run Python and the linter in bwrap.
+
+    Paths keep their host names, because the commands name
+    ``sys.executable`` and the linter by their host path.
+    """
+    paths = ["/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache"]
+    # A venv needs both itself and the installation it was created from.
+    paths += [sys.prefix, sys.base_prefix]
+    linter = shutil.which("ruff") or shutil.which("flake8")
+    if linter:
+        # Bind the file only, plus its own venv when a tool manager made one.
+        paths.append(linter)
+        tool_env = Path(linter).resolve().parent.parent
+        if (tool_env / "pyvenv.cfg").is_file():
+            paths.append(str(tool_env))
     pairs: list[str] = []
-    for path in ("/usr", "/bin", "/lib", "/lib64"):
-        if Path(path).exists():
+    for path in dict.fromkeys(paths):
+        if path != "/" and Path(path).exists() and not (
+                path.startswith("/usr/")):
             pairs.extend(["--ro-bind", path, path])
-    exe = Path(sys.executable).resolve()
-    # Bind the interpreter prefix (venv / pyenv) when it is outside /usr.
-    for parent in (exe.parent, *exe.parents):
-        text = str(parent)
-        if text in {"/", "/home", "/Users", "/usr", "/bin", "/lib", "/lib64"}:
-            continue
-        if parent.exists() and text.startswith(("/",)):
-            pairs.extend(["--ro-bind", text, text])
-            break
     return pairs
 
 
