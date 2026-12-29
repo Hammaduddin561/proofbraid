@@ -19,7 +19,6 @@ Backends:
 from __future__ import annotations
 
 import base64
-import importlib.util
 import os
 import shutil
 import subprocess
@@ -131,14 +130,8 @@ def _bwrap_run(repo_copy: Path,
         for p in py_files
     ) or (repo_copy / "tests").exists()
     if has_tests:
-        if importlib.util.find_spec("pytest"):
-            inner = [sys.executable, "-m", "pytest", "-q",
-                     "-p", "no:cacheprovider"]
-        else:
-            inner = [sys.executable, "-m", "unittest", "discover", "-q"]
-        code, out = _run_bwrap(build_bwrap_command(repo_copy, inner), timeout=300)
-        if code != 0:
-            failures.append(f"tests failed:\n{out[-2000:]}")
+        failures.extend(verify_mod.run_tests(repo_copy, lambda inner: _run_bwrap(
+            build_bwrap_command(repo_copy, inner), timeout=300)))
     return failures, "bwrap"
 
 
