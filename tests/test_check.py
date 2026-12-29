@@ -278,6 +278,17 @@ class TestGateFixes(CheckCase):
         self.write(**{"src/calc": CALC})
         self.assertEqual(verify.verify_repo(self.root), [])
 
+    def test_unittest_fallback_reaches_plain_tests_dir(self):
+        self.write(**{"calc": BROKEN, "tests/test_calc": TEST})
+        with mock.patch.object(verify.importlib.util, "find_spec",
+                               return_value=None):
+            self.assertTrue(verify.verify_repo(self.root))
+            self.write(calc=CALC)
+            self.assertEqual(verify.verify_repo(self.root), [])
+            # Pytest-style functions are invisible to unittest: not a pass.
+            self.write(**{"tests/test_calc": "def test_x():\n    assert False\n"})
+            self.assertIn("ran none", verify.verify_repo(self.root)[0])
+
     def test_mcp_check_change(self):
         self.write(calc=CALC, test_calc=TEST)
         self.commit()
