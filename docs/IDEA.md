@@ -354,7 +354,7 @@ any check that rewrites a changed file rejects the change.
 **Red team (December 2026).** 23 ways to get a broken function accepted were
 tried, among them deselecting its test in `pytest.ini`, exiting early with code
 0, replacing `pytest`, detecting the test run, and hardcoding the expected
-answer. With pytest installed, 15 worked. Now 10 of those are rejected, and
+answer. With pytest installed, 17 worked. Now 12 of those are rejected, and
 the other 5 are accepted with a warning by default and rejected by
 `--strict-tests`.
 
