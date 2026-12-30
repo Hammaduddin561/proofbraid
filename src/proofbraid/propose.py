@@ -35,7 +35,7 @@ from . import graph as graph_mod
 from . import linecov
 from . import providers
 from . import sandbox as sandbox_mod
-from . import store, verify
+from . import store, tamper, verify
 from . import vectors as vectors_mod
 
 
@@ -949,6 +949,13 @@ def _edited_failing_tests(failures: list[str], test_rels: list[str]) -> list[str
 def _change_evidence(root: Path, contents: dict[str, str | None]) -> dict:
     """Facts about the change that a reviewer should see either way."""
     evidence: dict = _test_changes(root, contents)
+    config, _ = tamper.config_changes(root, contents, graph_mod.is_test_config_rel)
+    aware = tamper.test_aware_code(root, contents, graph_mod.is_test_rel)
+    aware += tamper.hardcoded_answers(
+        root, contents, graph_mod.is_test_rel,
+        [rel for rel in graph_mod.oracle_rels(root) if rel.endswith(".py")])
+    evidence.update({key: value for key, value in (
+        ("test_config_changed", config), ("test_aware_code", aware)) if value})
     before, after = deps.declared(
         root, {rel: text or "" for rel, text in contents.items()})
     if after - before:
@@ -1156,7 +1163,8 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
         target = contained_path(root, rel)
         if target is None:
             continue
-        if graph_mod.is_hook_rel(rel) and not target.is_file():
+        if ((graph_mod.is_hook_rel(rel) or tamper.shadows_runner(rel))
+                and not target.is_file()):
             return {"ok": False,
                     "error": f"proposal adds protected file {rel!r}",
                     "provider": provider_used, "provider_attempts": attempts,
@@ -1273,15 +1281,22 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
                     **evidence}
 
         touched = [*evidence.get("removed_tests", []),
-                   *evidence.get("weakened_tests", [])]
+                   *evidence.get("weakened_tests", []),
+                   *(f"{rel}: test configuration changed"
+                     for rel in evidence.get("test_config_changed", [])),
+                   *evidence.get("test_aware_code", [])]
         if strict_tests and touched:
             return _rejected(
-                ["existing tests were removed or weakened:\n" + "\n".join(touched)],
+                ["the change can influence its own tests:\n" + "\n".join(touched)],
                 "static", "strict_tests")
 
         test_rels = [rel for rel in changed if graph_mod.is_test_rel(rel)]
         prod_rels = [rel for rel in changed if rel not in test_rels]
-        quarantine_rels = _oracle_quarantine_rels(root, changed, prod_rels)
+        # The rules in force before the change judge it; its own come second.
+        _, config_rels = tamper.config_changes(
+            root, new_contents, graph_mod.is_test_config_rel)
+        quarantine_rels = [
+            *_oracle_quarantine_rels(root, changed, prod_rels), *config_rels]
         if prod_rels and quarantine_rels:
             _quarantine_tests(root, tmp_path, quarantine_rels)
         checked = _checked()
@@ -1302,7 +1317,8 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
                        and all(f.startswith("tests failed:") for f in failures))
             if not updated:
                 return _rejected(failures, via, oracle_name)
-        model_oracle_rels = [rel for rel in test_rels if rel in new_contents]
+        model_oracle_rels = [rel for rel in [*test_rels, *config_rels]
+                             if rel in new_contents]
         if prod_rels and model_oracle_rels:
             try:
                 _restore_tests(tmp_path, new_contents, model_oracle_rels)

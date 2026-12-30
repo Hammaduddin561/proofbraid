@@ -43,6 +43,9 @@ def _run_gate(root: Path, task: str, entries: list[dict], diff: bool,
         if report["oracle"].startswith("compile_lint"):
             report["warning"] = (
                 "no pre-existing tests: this only proves the change compiles")
+        elif "test_aware_code" in report:
+            report["warning"] = ("new code can tell or fool a test run, so passing "
+                                 "tests are weak evidence; read test_aware_code")
         elif report.get("changed_line_coverage", {}).get("percent") == 0:
             report["warning"] = ("no test executed any changed line, so passing "
                                  "tests say nothing about this change")

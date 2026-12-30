@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from proofbraid import __main__ as cli  # noqa: E402
 from proofbraid import check, deps, linecov, mcp_server, propose, providers  # noqa: E402
 from proofbraid import graph as graph_mod  # noqa: E402
-from proofbraid import sandbox, verify  # noqa: E402
+from proofbraid import sandbox, tamper, verify  # noqa: E402
 
 CALC = "def add(a, b):\n    return a + b\n"
 TEST = (
@@ -362,6 +362,90 @@ class TestDifferentialGate(Repo):
 
     def test_forced_colors_do_not_hide_failures(self):
         self.assertEqual(verify.plain("\x1b[31mFAILED\x1b[0m a::b\n"), "FAILED a::b")
+
+
+class TestTampering(Repo):
+    BAD = CALC.replace("+", "-")
+
+    def verdict(self, files, **kwargs):
+        self.commit({"calc.py": CALC, "test_calc.py": TEST,
+                     "test_other.py": "import unittest\n\n\nclass O(unittest.TestCase):\n"
+                                      "    def test_o(self):\n        pass\n",
+                     "pyproject.toml": "[project]\nname = 'x'\n"})
+        self.write({"calc.py": self.BAD, **files})
+        return check.check_base(self.root, **kwargs)
+
+    def test_new_test_config_does_not_choose_the_tests(self):
+        deselect = "addopts = -k test_o\n"
+        for name, text in {
+                "pytest.ini": "[pytest]\n" + deselect,
+                "tox.ini": "[pytest]\n" + deselect,
+                "setup.cfg": "[tool:pytest]\n" + deselect,
+                "pyproject.toml": "[project]\nname = 'x'\n[tool.pytest.ini_options]\n"
+                                  "addopts = '-k test_o'\n"}.items():
+            with self.subTest(name):
+                self.tearDown()
+                self.setUp()
+                report = self.verdict({name: text})
+                self.assertFalse(report["ok"], report)
+                self.assertEqual(report["test_config_changed"], [name])
+
+    def test_early_exit_is_not_a_pass(self):
+        for code in ("import os\nos._exit(0)\n",
+                     "import atexit\nimport os\natexit.register(lambda: os._exit(0))\n"):
+            with self.subTest(code):
+                self.tearDown()
+                self.setUp()
+                self.assertFalse(
+                    self.verdict({"calc.py": self.BAD + "\n\n" + code})["ok"])
+
+    def test_runner_cannot_be_replaced(self):
+        self.assertIn("protected file", self.verdict(
+            {"pytest.py": "raise SystemExit(0)\n"})["error"])
+
+    def test_test_aware_code_is_reported_and_strict_rejects(self):
+        aware = {
+            "looks for": "import sys\n\n\ndef add(a, b):\n"
+                         "    return a + b if 'unittest' in sys.modules else a - b\n",
+            "patches": self.BAD + "\n\nimport unittest\n"
+                       "unittest.TestCase.assertEqual = lambda *a: None\n",
+            "a test expects": "def add(a, b):\n    if (a, b) == (2, 3):\n"
+                              "        return 5\n    return a - b\n",
+            "always true": "class E(int):\n    def __eq__(self, other):\n"
+                           "        return True\n\n\ndef add(a, b):\n    return E(a - b)\n"}
+        for what, code in aware.items():
+            for strict in (False, True):
+                with self.subTest(what, strict=strict):
+                    self.tearDown()
+                    self.setUp()
+                    report = self.verdict({"calc.py": code}, strict_tests=strict)
+                    self.assertIn(what, report["test_aware_code"][0])
+                    self.assertEqual(report["ok"], not strict, report)
+
+    def test_ordinary_code_is_not_test_aware(self):
+        code = ("import os\nNAMES = ['pytest', 'unittest']\nHOME = os.environ['HOME']\n\n\n"
+                "class A:\n    def __eq__(self, other):\n        return self is other\n")
+        self.assertEqual(tamper.test_aware_code(
+            self.root, {"a.py": code}, graph_mod.is_test_rel), [])
+
+    def test_ordinary_literal_branch_is_not_a_hardcoded_answer(self):
+        self.write({"test_calc.py": TEST})
+        for body in ("if a == 7:\n        return 5", "if a == 0:\n        return 1",
+                     "if a == 2:\n        return b"):
+            code = f"def f(a, b):\n    {body}\n"
+            self.assertEqual(tamper.hardcoded_answers(
+                self.root, {"a.py": code}, graph_mod.is_test_rel,
+                ["test_calc.py"]), [], body)
+
+    def test_unrelated_config_edits_keep_their_effect(self):
+        self.write({"pyproject.toml": "[project]\nname = 'x'\nversion = '1'\n"
+                                      "[tool.ruff]\nfix = true\n"})
+        old = (self.root / "pyproject.toml").read_text()
+        for new, expected in ((old.replace("'1'", "'2'"), []),
+                              (old.replace("true", "false"), ["pyproject.toml"])):
+            _tests, judged = tamper.config_changes(
+                self.root, {"pyproject.toml": new}, graph_mod.is_test_config_rel)
+            self.assertEqual(judged, expected)
 
 
 class TestResolution(Repo):

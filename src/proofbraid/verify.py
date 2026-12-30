@@ -106,12 +106,40 @@ def test_env(root: Path) -> dict[str, str]:
                          **test_import_path(root, str(root))})
 
 
+_JUNIT = ".proofbraid-junit.xml"
+
+
+def _incomplete(report: Path) -> str:
+    """Why a pytest report does not back an exit code of 0, or "".
+
+    Code under test runs inside the pytest process and can end it with any
+    exit code, so the code alone is not evidence that the suite ran.
+    """
+    if report.is_symlink() or not report.is_file():
+        return "it ended before the suite finished"
+    text = report.read_text(encoding="utf-8", errors="replace")
+    suites = re.findall(r"<testsuite\s[^>]*>", text)
+    counts = {key: sum(int(n) for suite in suites
+                       for n in re.findall(rf'\b{key}="(\d+)"', suite))
+              for key in ("tests", "failures", "errors")}
+    if counts["failures"] or counts["errors"]:
+        return "its report lists failing tests"
+    return "" if counts["tests"] else "it ran no tests"
+
+
 def run_tests(root: Path, run: Callable[[list[str]], tuple[int, str]]
               ) -> list[str]:
     """Run the suite through ``run`` (a backend); returns failures."""
     if importlib.util.find_spec("pytest"):
+        report = root / _JUNIT
+        report.unlink(missing_ok=True)
         code, out = run([sys.executable, "-m", "pytest", "-q",
-                         "-p", "no:cacheprovider", *_plugin_args(root)])
+                         "-p", "no:cacheprovider", *_plugin_args(root),
+                         f"--junitxml={_JUNIT}"])
+        problem = _incomplete(report)
+        report.unlink(missing_ok=True)
+        if code == 0 and problem:
+            return [f"tests failed:\npytest exited 0, but {problem}\n{out[-2000:]}"]
         return [f"tests failed:\n{out[-2000:]}"] if code != 0 else []
     # unittest does not descend into directories without __init__.py, so a
     # plain ``tests/`` folder has to be named as its own start directory.
@@ -128,7 +156,8 @@ def run_tests(root: Path, run: Callable[[list[str]], tuple[int, str]]
         count = int(found[-1]) if found else 0
         ran += count
         # Python 3.12+ exits 5 when a start directory holds no tests.
-        if code != 0 and not (code == 5 and count == 0):
+        finished = code != 0 or not count or re.search(r"^OK\b", out, re.MULTILINE)
+        if not finished or (code != 0 and not (code == 5 and count == 0)):
             failures.append(f"tests failed:\n{out[-2000:]}")
     if not ran and not failures:
         failures.append("tests failed:\ntest files exist but unittest ran none "
