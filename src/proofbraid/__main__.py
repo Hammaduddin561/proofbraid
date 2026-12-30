@@ -78,6 +78,7 @@ def _cmd_propose(args) -> int:
         mutant_probe=getattr(args, "mutant_probe", 0) or 0,
         allow_empty_oracle=getattr(args, "allow_empty_oracle", False),
         min_coverage=args.min_coverage, strict_tests=args.strict_tests,
+        locate_fault=not args.no_locate,
     )
     print(json.dumps(report, indent=2))
     return 0 if report.get("ok") else 1
@@ -241,6 +242,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-empty-oracle", action="store_true",
                    help="allow --apply when no pre-existing tests exist "
                         "(default: refuse vacuous compile_lint applies)")
+    p.add_argument("--no-locate", action="store_true",
+                   help="do not run the tests first to find which code the "
+                        "failing ones execute")
     _add_gates(p)
     p.set_defaults(func=_cmd_propose)
 

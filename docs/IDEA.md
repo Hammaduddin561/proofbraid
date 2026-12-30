@@ -7,6 +7,10 @@ choice, and what is still unproven. It is a working document, not submission
 copy: the submission video must show only what was built during the event
 (see §5).*
 
+*Updated December 2026 for version 0.9.0: §2F, §2G and §3 describe the tool as
+it is now. Passages dated October are kept as the record of the event build.
+Commands and limits are in the README.*
+
 ---
 
 ## 1. The idea in full
@@ -105,7 +109,19 @@ and is described in the hackathon application only as "a local,
 evidence-grounded source memory and verification engine." Its name stays
 out of all public submission materials.
 
-### Current state (Oct 26, 2026)
+### Current state (December 2026, version 0.9.0)
+
+- `propose` runs the current tests first and shows the model the code that the
+  failing ones point at, then asks for a unified diff.
+- `check` puts a change from any agent or person through the same gate, without
+  a model call. The MCP server offers it to agents.
+- The gate uses the tests and configuration from before the change, measures
+  changed-line coverage, checks new dependencies, and looks for changes that
+  target the tests.
+- Any OpenAI compatible endpoint works as the proposer.
+- Python only, standard library only.
+
+### State at the event start (Oct 26, 2026)
 
 Scaffold built and smoke-tested: `proofbraid index / graph / verify /
 propose / daemon / hypotheses`, pure Python stdlib, no dependencies.
@@ -372,7 +388,42 @@ named. Code that a task names, or a traceback points at, now comes first.
 Checked on 32 planted bugs in h11, itsdangerous, tomlkit and jinja2 that were
 not used for tuning: the faulty line reached the prompt in 31 cases instead of
 22 when the task named the function, and in 17 instead of 12 when it held only
-the failing test's output. The second case is still weak.
+the failing test's output. §G is about that second case.
+
+### G. Failing tests can point at the fault
+
+- AutoCodeRover ranks code by which tests execute it when a test suite is
+  available, and reports that this helps repair.
+  ([AutoCodeRover](https://arxiv.org/abs/2404.05427))
+- Repair results drop when the fault location is realistic instead of given.
+  ([Exploring Generalizable APR with LLMs](https://arxiv.org/abs/2506.03283))
+
+**What this means for Proofbraid:** `propose` runs the tests before asking the
+model. Each line gets an Ochiai score: high when failing tests run it and
+passing tests do not. A function ranks by its best line, since a function that
+every test enters can still take the wrong branch only in the failing ones.
+Ranking by whole functions put the faulty one first in 11 of 32 planted bugs,
+ranking by line in 21, and in the first three in 30 instead of 23.
+
+**Measured (December 2026)** on 23 other planted bugs in h11, itsdangerous,
+tomlkit and jinja2, none used for tuning, on Python 3.13. The faulty line was in
+the prompt in:
+
+| Task contains | 0.8.3 | 0.9.0 |
+|---|---|---|
+| the function name | 20 | 23 |
+| only the failing test's output | 9 | 21 |
+| "make the failing tests pass" | 1 | 21 |
+
+Being in the prompt does not mean the model fixes it.
+
+**Tried and dropped.** On retry, a model often sent the same wrong change again.
+Showing it the rejected change is a known remedy
+([ChatRepair](https://arxiv.org/abs/2301.13246)), though a later study found
+little benefit ([2503.15050](https://arxiv.org/abs/2503.15050)). On one h11 bug
+with one model, no wording of it led to a fix in 15 retries, against 1 in 15
+without it, and the new diffs were often written on top of the rejected one. It
+is not in the tool.
 
 ### Mapping: design choice → evidence → Proofbraid's difference
 
@@ -380,6 +431,7 @@ the failing test's output. The second case is still weak.
 |---|---|---|
 | AST dependency graph as the index | DADG, RepoGraph, GraphCoder, PKG (§C) | No graph DB, no query language; the graph is a local JSON file, rebuilt on change |
 | Retrieve callers + callees, not top-k similar | Graph beats similarity; similar code can cost 15% (§C) | Retrieval is reachability from task-named symbols, plus their direct edges |
+| Show code that failing tests run and passing tests do not | Spectrum-based fault localization (§G) | Runs before the model is asked; only picks what it sees, never decides acceptance |
 | Verify in a disposable copy before applying | Self-Debugging, Reflexion, ReVeal; independent oracles win (§D) | Verification gates the write itself; default is dry-run, `--apply` is opt-in |
 | Evict superseded hypotheses | Forgetting as a feature; stale > forgotten (§E) | Eviction is deletion on verified replacement, with hash-checked provenance |
 | Local-first, model call only for diffs | Context degradation grows with window size (§A) | Small grounded prompts instead of whole-repo dumps; token use stays low |
@@ -392,9 +444,9 @@ the failing test's output. The second case is still weak.
 1. **Python only.** The graph indexer covers Python today. The
    tree-sitter seam is marked but unbuilt; a JS/TS demo repo would
    currently index nothing.
-2. **Full-file output.** The model returns whole file contents, not
-   diffs. That is safer to verify but wasteful on tokens and risky on
-   large files; unified-diff output is the planned next step.
+2. **Large repositories are little tested.** Unified diffs replaced full
+   files as the default. Trials so far used libraries of up to a few tens
+   of thousands of lines, and one planted bug each.
 3. **Self-generated test bias.** If a repo's tests are weak, the loop
    verifies against a weak oracle and can pass bad changes. The
    literature's answer — independent oracles — is only as good as the
@@ -408,20 +460,18 @@ the failing test's output. The second case is still weak.
    and maintain (survey hierarchy, §C). On a very large repo, full
    re-indexing on every change will lag; incremental indexing is
    future work, and the demo should stay on small-to-medium repos.
-6. **Single-model dependence.** All diffs come from one model family
-   via one API. A bad model day, an outage, or credit exhaustion stops
-   proposing entirely. The rest of the tool still works (index, graph,
-   verify, daemon) without the key.
-7. **No measured results yet.** Everything in §2 supports the design,
-   not this implementation. The credible claims at submission time
-   are: the loop works end-to-end on the sample repo, verification
-   catches real bugs, and token use stays small because prompts are
-   grounded spans. Anything stronger needs measured runs (tasks fixed
-   with graph vs without, tokens per task, verification catch rate).
+6. **Proposals depend on the model.** `propose` needs an endpoint that
+   answers in time, and hosted free tiers often did not. Everything else,
+   including `check`, works without a model or a key.
+7. **Few measured results.** §2F and §2G report what was measured: which
+   code reaches the prompt, how tampering is caught, and small live runs.
+   The planted bugs are single flipped comparisons or arithmetic signs, which
+   is easier than most real bugs. There is no result on a public benchmark
+   such as SWE-bench.
 
 ---
 
-## 4. Next steps to Nov 4, 9:00 PM ET
+## 4. Next steps to Nov 4, 9:00 PM ET (event record, now past)
 
 1. Claim the $150 Meta Model API credits (form from the Oct 26 blast;
    card on file required; spend-limit notification on).

@@ -9,7 +9,7 @@ License: MIT, see LICENSE.
 Proofbraid is a dependency graph plus verify before apply plus hypothesis
 eviction. It maps a repo into a real dependency graph from the Python
 parser, retrieves only the code that is structurally related to a task,
-and asks the Meta Model API (Muse Spark), or Baseten hosted Muse Spark
+runs the existing tests to see which code the failing ones execute, and asks the Meta Model API (Muse Spark), or Baseten hosted Muse Spark
 Open as the open weights second proposer, to propose a change. Before
 anything touches the real files, it checks that change in a disposable
 copy of the repo: compile, lint and tests. Verified fixes are recorded as
@@ -25,7 +25,7 @@ proofbraid graph <repo>                 print symbols and call edges
 proofbraid vectors <repo>               build local hybrid retrieval shards
 proofbraid retrieve <repo> "task"       show retrieval seeds/neighbors (JSON)
 proofbraid eval retrieve [--budget N]   offline Recall@N on frozen fixtures
-proofbraid propose <repo> "task" [--provider meta|baseten|custom] [--full] [--retry N] [--apply] [--sandbox local|bwrap|modal] [--mutant-probe N] [--min-coverage PCT] [--strict-tests]
+proofbraid propose <repo> "task" [--provider meta|baseten|custom] [--full] [--retry N] [--apply] [--sandbox local|bwrap|modal] [--mutant-probe N] [--min-coverage PCT] [--strict-tests] [--no-locate]
 proofbraid check <repo> --patch FILE|-   verify any agent's diff, no model call [--apply]
 proofbraid check <repo> --base REF       verify everything changed since a git ref
 proofbraid verify <repo>                run the verification loop directly
@@ -118,16 +118,26 @@ queried: a name existing there does not make it safe.
    object; `proofbraid retrieve` prints the same shape without calling a
    model. `proofbraid eval retrieve` scores patch localization and dependent
    recall on frozen fixtures (no network).
-2. It asks the chosen provider for a proposal. By default the model
+   Code that the task names, or that a traceback in it points at, comes
+   first.
+2. It runs the current tests in a disposable copy. If some fail, the functions
+   with lines that failing tests run, and passing tests mostly do not, are
+   shown to the model too, with the test output (cut to 3000 characters). So "make the failing tests
+   pass" is enough of a task. The `retrieval` report lists them under
+   `suspects`. This costs one extra test run, stopped after 120 seconds, and
+   sends the test output to the provider; `--no-locate` turns it off. It only
+   chooses what the model sees and never decides acceptance.
+3. It asks the chosen provider for a proposal. By default the model
    returns unified diffs, or SEARCH/REPLACE `edits` blocks. With `--full`
    it returns full new file contents as JSON instead.
-3. It writes the proposal into a disposable temp copy of the repo. Diffs
+4. It writes the proposal into a disposable temp copy of the repo. Diffs
    and SEARCH/REPLACE edits are applied in memory first with exact content
    match (indent-tolerant unique match for edits). Wrong `@@` line numbers
    are tolerated when the hunk context matches uniquely; ambiguous or
    non-matching context fails closed. A malformed proposal fails entirely,
-   and nothing is partly applied.
-4. It runs verification on the temp copy: `py_compile`, a linter when one
+   and nothing is partly applied. One that changes nothing is sent back
+   without a test run.
+5. It runs verification on the temp copy: `py_compile`, a linter when one
    is installed, and pytest or unittest when tests exist. Optional
    `--sandbox bwrap` runs those steps under bubblewrap (fail-closed if
    `bwrap` is missing). Verify subprocesses get a scrubbed environment
@@ -138,7 +148,7 @@ queried: a name existing there does not make it safe.
    is refused when the oracle would be vacuous (no tests) unless
    `--allow-empty-oracle`. Optional `--mutant-probe N` records cheap AST
    mutant kills after a green run. New hook files are blocked.
-5. On a pass it saves the hypothesis, including the unified diff and which
+6. On a pass it saves the hypothesis, including the unified diff and which
    oracle ran, appends superseded verified rows to
    `.proofbraid/evictions.json`, and applies the change only with
    `--apply`. On a failure it reports the reasons and leaves the real repo
@@ -164,6 +174,7 @@ temp copy, and `--apply` only fires after a verified pass.
 ```bash
 proofbraid propose examples/sample_repo "fix the off by one in add()" --retry 3
 proofbraid propose examples/sample_repo "fix add" --sandbox bwrap --mutant-probe 3
+proofbraid propose <repo> "make the failing tests pass" --retry 3
 ```
 
 The code also accepts `--provider fireworks`, `--provider all` and
@@ -315,6 +326,11 @@ the repo. They are not configured or tested live. Verification runs locally, and
   `--full` requests complete file contents. Diffs require exact context;
   `@@` line numbers may be wrong when the hunk still matches uniquely.
   There is no semantic fuzzy matching.
+- Fault location needs a failing test. It sees which lines ran, not why they
+  went wrong, so a line that every test runs is hard to rank. On Python 3.10
+  and 3.11 it sees only which functions ran and ranks less well. Code that runs
+  only in a subprocess started by a test is not seen. It is off with
+  `--sandbox modal`.
 - Vectors are hashed TF-IDF (standard library, 256 dimensions), not
   neural embeddings.
 - Hybrid retrieval is experimental. Use `proofbraid retrieve` and

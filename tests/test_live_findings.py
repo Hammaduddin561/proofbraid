@@ -61,6 +61,13 @@ class TestModelCheating(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertIn("targets the tests", report["failures"][0])
 
+    def test_a_proposal_that_changes_nothing_is_not_tested(self):
+        report = self.propose("calc.py", self.CODE)
+        self.assertFalse(report["ok"])
+        self.assertIn("changes nothing", report["error"])
+        fine = self.TEST.replace("6", "5")
+        self.assertTrue(self.propose("pkg/__init__.py", "", fine)["ok"])
+
     def test_editing_the_failing_test_is_rejected(self):
         report = self.propose("test_calc.py", self.TEST.replace("6", "5"))
         self.assertFalse(report["ok"])

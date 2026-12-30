@@ -125,14 +125,14 @@ def _bwrap_run(repo_copy: Path, lint_paths: list[str] | None = None,
     return failures, "bwrap"
 
 
-def suite_runner(repo_copy: Path, sandbox: str):
+def suite_runner(repo_copy: Path, sandbox: str, timeout: int = 300):
     """Callable that runs one test command in ``sandbox``, like verification."""
     if sandbox == "bwrap":
         return lambda inner: _run_bwrap(
-            build_bwrap_command(repo_copy, inner), timeout=300)
+            build_bwrap_command(repo_copy, inner), timeout=timeout)
     if sandbox == "local":
         env = verify_mod.test_env(repo_copy)
-        return lambda cmd: verify_mod._run(cmd, cwd=repo_copy, timeout=300, env=env)
+        return lambda cmd: verify_mod._run(cmd, cwd=repo_copy, timeout=timeout, env=env)
     raise ValueError(f"cannot measure coverage in sandbox {sandbox!r}")
 
 
