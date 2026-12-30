@@ -111,7 +111,7 @@ def _bodies(lines: list[str]) -> list[str]:
     return [line.rstrip("\r\n") for line in lines]
 
 
-def _parse_hunk_body(lines: list[str], start: int
+def _parse_hunk_body(lines: list[str], start: int, lenient: bool = False
                      ) -> tuple[list[tuple[str, str]], int, int, int, bool]:
     """Parse hunk body lines.
 
@@ -130,6 +130,10 @@ def _parse_hunk_body(lines: list[str], start: int
                 no_final_newline = True
             pos += 1
             continue
+        if not line and lenient:
+            if not any(lines[pos:]):
+                break  # blank lines after the diff, not context
+            line = " "  # models drop the space that marks a blank context line
         if not line or line[0] not in " +-":
             raise ValueError("malformed hunk line")
         marker, text = line[0], line[1:]
@@ -260,11 +264,15 @@ def _similar_lines_hint(text: str, needle: str, limit: int = 3) -> str:
     return "\n".join(best)
 
 
-def apply_unified_diff(original: str, diff: str) -> str:
+def apply_unified_diff(original: str, diff: str, lenient: bool = False) -> str:
     """Apply a unified diff with exact content match.
 
     @@ line numbers are used when they land on matching context; otherwise
     the hunk is anchored by unique exact content (no fuzzy matching).
+
+    ``lenient`` is for diffs a model wrote. Models often miscount the lines in
+    an @@ header or leave the numbers out while the code itself is right. Such
+    a header is ignored, and the hunk must then match exactly one place.
     """
     if not isinstance(diff, str):
         raise ValueError("diff must be text")
@@ -300,24 +308,33 @@ def apply_unified_diff(original: str, diff: str) -> str:
         r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$")
     while line_pos < len(lines):
         match = hunk_re.fullmatch(lines[line_pos])
-        if not match:
+        if not match and not (lenient and lines[line_pos].startswith("@@")):
+            if lenient and not any(lines[line_pos:]):
+                break
             raise ValueError("malformed hunk header")
-        old_start = int(match.group(1))
-        old_count = int(match.group(2) or 1)
-        new_count = int(match.group(4) or 1)
-        if (old_start < (1 if old_count else 0)
-                or int(match.group(3)) < (1 if new_count else 0)):
-            raise ValueError("invalid hunk line position")
-
         ops, line_pos, seen_old, seen_new, no_final_newline = _parse_hunk_body(
-            lines, line_pos + 1)
-        if seen_old != old_count or seen_new != new_count:
-            raise ValueError("hunk line counts do not match the header")
+            lines, line_pos + 1, lenient)
+        trusted = False
+        if match:
+            old_start = int(match.group(1))
+            old_count = int(match.group(2) or 1)
+            new_count = int(match.group(4) or 1)
+            if (old_start < (1 if old_count else 0)
+                    or int(match.group(3)) < (1 if new_count else 0)):
+                if not lenient:
+                    raise ValueError("invalid hunk line position")
+            elif seen_old != old_count or seen_new != new_count:
+                if not lenient:
+                    raise ValueError("hunk line counts do not match the header")
+            else:
+                trusted = True
+        if not trusted and not seen_old and source:
+            raise ValueError("insertion needs a valid @@ header or context lines")
 
         old_lines = [text for marker, text in ops if marker in " -"]
-        hinted = None if old_count == 0 else old_start - 1
-        if old_count == 0:
-            hinted = old_start  # insertion after this many lines (0-based index)
+        hinted = None
+        if trusted:  # an insertion goes after this many lines (0-based index)
+            hinted = old_start if old_count == 0 else old_start - 1
         anchor = _find_hunk_anchor(source, old_lines, source_pos, hinted)
         if anchor < last_anchor:
             raise ValueError("hunks are not in ascending order")
@@ -819,7 +836,8 @@ def _entry_format(entry: dict) -> str:
 
 
 def _apply_entry(original: str, entry: dict, prefer_diff: bool,
-                 allow_delete: bool = False) -> str | None:
+                 allow_delete: bool = False, lenient: bool = False
+                 ) -> str | None:
     """Materialize one file entry into new contents (None = deleted)."""
     kind = _entry_format(entry)
     if kind == "delete":
@@ -829,7 +847,7 @@ def _apply_entry(original: str, entry: dict, prefer_diff: bool,
     if kind == "edits":
         return apply_search_replace(original, entry["edits"])
     if kind == "diff":
-        return apply_unified_diff(original, entry["diff"])
+        return apply_unified_diff(original, entry["diff"], lenient=lenient)
     if kind == "content":
         if prefer_diff:
             raise ValueError(
@@ -1204,7 +1222,8 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
                             if target.exists() else "")
                 new_contents[rel] = _apply_entry(
                     original, entry, prefer_diff=diff,
-                    allow_delete=provider_used == EXTERNAL)
+                    allow_delete=provider_used == EXTERNAL,
+                    lenient=provider_used != EXTERNAL)
             except (OSError, UnicodeError, ValueError) as exc:
                 return {"ok": False,
                         "error": f"{err_prefix} for {rel}: {exc}",
@@ -1290,6 +1309,13 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
                 ["the change can influence its own tests:\n" + "\n".join(touched)],
                 "static", "strict_tests")
 
+        # Nobody has reviewed a model's proposal, and it can simply try again.
+        aware = evidence.get("test_aware_code", [])
+        if aware and provider_used != EXTERNAL:
+            return _rejected(
+                ["the change targets the tests instead of the behaviour:\n"
+                 + "\n".join(aware)], "static", "test_aware_code")
+
         test_rels = [rel for rel in changed if graph_mod.is_test_rel(rel)]
         prod_rels = [rel for rel in changed if rel not in test_rels]
         # The rules in force before the change judge it; its own come second.
@@ -1343,6 +1369,19 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
                            else "compile_lint") + "+model_tests_checked"
         elif test_rels:
             oracle_name = "test_edit_on_unchanged_code"
+            edited = [rel for rel in test_rels if rel in new_contents
+                      and (base_path / rel).is_file()]
+            if provider_used != EXTERNAL and edited:
+                try:
+                    before = verify.run_tests(
+                        base_path, sandbox_mod.suite_runner(base_path, sandbox))
+                except (FileNotFoundError, RuntimeError, ValueError):
+                    before = []  # no separate runner for this sandbox
+                if before:
+                    return _rejected(
+                        ["the tests failed before this change and pass only because "
+                         "they were edited; the code is unchanged:\n"
+                         + "\n".join(edited)], via, "test_edit_hides_failure")
         elif verify.has_tests(root):
             oracle_name = "pre_existing_tests"
         else:

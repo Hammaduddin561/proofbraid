@@ -243,7 +243,8 @@ meta, baseten and fireworks presets are conveniences, not the limit.
 - `PROOFBRAID_API_KEY`: the key sent as the Bearer token
 - `PROOFBRAID_MODEL`: the model name the endpoint expects
 
-If one is missing, `propose` stops before any network call and names the
+`PROOFBRAID_TIMEOUT` is optional: seconds to wait for a reply, 120 by default.
+If a required one is missing, `propose` stops before any network call and names the
 missing variable. `proofbraid providers` shows whether custom is ready.
 Example with a local Ollama server (Ollama ignores the key, but one must
 be set):
@@ -323,7 +324,9 @@ the repo. They are not configured or tested live. Verification runs locally, and
   `--sandbox bwrap` fails closed when bubblewrap is missing. Modal remains
   unconfigured for live use.
 - Two proposers are supported: Meta Model API (primary) and Baseten hosted Muse Spark Open (second).
-- `--provider custom` and `proofbraid mcp` are covered by mocked tests only and have not been run live against a model or an agent.
+- `--provider custom` was run live against NVIDIA NIM in December 2026 with
+  small tasks. The meta and baseten presets and `proofbraid mcp` are covered by
+  mocked tests only.
 - Indexed files carry provenance: a SHA-256 content hash, plus git HEAD
   and the last commit per file when the repo is a git repo.
 - The daemon polls content hashes, which is simple and portable.

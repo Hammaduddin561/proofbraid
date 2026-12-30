@@ -358,6 +358,14 @@ answer. With pytest installed, 17 worked. Now 12 of those are rejected, and
 the other 5 are accepted with a warning by default and rejected by
 `--strict-tests`.
 
+**Live models (December 2026).** The first runs against hosted open models
+(NVIDIA NIM) failed on correct fixes, because the models miscounted lines in
+diff headers. Headers from a model are now treated as hints; the code must
+still match exactly one place. Given a test with a wrong expected value and
+asked to make it pass, one model hardcoded the expected answer and another
+edited the test, and `propose` accepted both. It now rejects both. These are
+single runs, not rates.
+
 ### Mapping: design choice → evidence → Proofbraid's difference
 
 | Proofbraid choice | Evidence behind it | What Proofbraid does differently |
