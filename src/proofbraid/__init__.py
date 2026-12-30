@@ -5,4 +5,4 @@ and verifies every proposal in a disposable copy before it can touch the
 real repo. Pure stdlib, no third-party dependencies.
 """
 
-__version__ = "0.8.2"
+__version__ = "0.8.3"

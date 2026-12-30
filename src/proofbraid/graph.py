@@ -22,6 +22,7 @@ import operator
 import os
 import re
 import sys
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -234,6 +235,57 @@ def _symbol_key(sym: Symbol) -> str:
 def _task_words(task: str) -> set[str]:
     words = {w.strip("()[]{}:,.`'\"").lower() for w in task.split()}
     return {w for w in words if len(w) > 2}
+
+
+_IDENTIFIER = re.compile(r"(?<![\w.])[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*(?:\(|\b)")
+
+
+def named_symbols(graph: Graph, task: str) -> list[Symbol]:
+    """Symbols the task points at: by name, or by a traceback location.
+
+    A plain word such as "add" or "return" is not a reference. It has to look
+    like code: ``snake_case``, ``CamelCase``, ``Dotted.name`` or ``call()``.
+    """
+    names: dict[str, str] = {}  # name -> the class or module it was written with
+    for found in _IDENTIFIER.findall(task):
+        called = found.endswith("(")
+        *owners, name = found.rstrip("(").split(".")
+        if called or owners or "_" in name.strip("_") or re.search(r"[a-z][A-Z]", name):
+            names.setdefault(name, owners[-1] if owners else "")
+            for owner in owners:
+                names.setdefault(owner, "")
+    classes: dict[str, set[str]] = {}
+    for sym in graph.symbols:
+        if sym.kind == "class":
+            classes.setdefault(sym.name, set()).add(sym.file)
+    matched = []
+    for sym in graph.symbols:
+        if sym.name not in names:
+            continue
+        homes = classes.get(names[sym.name])
+        if homes and sym.file not in homes:
+            continue  # ``A.run`` does not mean the ``run`` of another file
+        matched.append(sym)
+    # A name found in many places says little; a method says more than its
+    # class, and production code more than a test.
+    seen = Counter(sym.name for sym in matched)
+    matched.sort(key=lambda sym: (
+        is_test_rel(sym.file), seen[sym.name] > 3, sym.kind == "class"))
+    # In a traceback the innermost frame, printed last, is nearest the fault.
+    files = {sym.file for sym in graph.symbols}
+    located = [sym for rel, line in reversed(_locations_in_order(task))
+               for match in _match_files(files, rel)
+               if (sym := symbol_covering(graph, match, line))]
+    picked: dict[str, Symbol] = {}
+    for sym in [*(s for s in located if not is_test_rel(s.file)), *matched, *located]:
+        picked.setdefault(_symbol_key(sym), sym)
+    return list(picked.values())
+
+
+def _locations_in_order(text: str) -> list[tuple[str, int]]:
+    hits = [(m.start(), m[1].replace("\\", "/"), int(m[2]))
+            for pattern in (_FILE_LINE, _PY_LINE) for m in pattern.finditer(text)]
+    return [(rel, line) for _start, rel, line in sorted(hits)]
 
 
 def reverse_dependents(graph: Graph, seeds: list[Symbol],

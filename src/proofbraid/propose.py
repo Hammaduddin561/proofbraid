@@ -61,7 +61,8 @@ MAX_RETRY = 5
 RETRY_ERROR_LIMIT = 4000
 PROMPT_FILE_CHAR_CAP = 24_000
 PROMPT_MAP_CHAR_CAP = 4_000
-PROMPT_BODY_FILE_LIMIT = 3
+PROMPT_BODY_FILE_LIMIT = 4
+PROMPT_SPANS_PER_FILE = 6
 
 _COPY_SKIP_NAMES = {
     ".git",
@@ -527,7 +528,7 @@ def build_prompt(task: str, spans: list[graph_mod.Symbol], root: Path,
             continue
         coverage = 0
         windows = []
-        for sym in syms[:4]:
+        for sym in syms[:PROMPT_SPANS_PER_FILE]:
             start, end, text = graph_mod.span_window(
                 root, sym, radius=window_radius)
             coverage += max(0, end - start + 1)
@@ -575,6 +576,14 @@ def retrieve_for_task(root: Path, task: str,
         spans = graph_mod.retrieve_spans(graph, task)
         report = graph_mod.explain_retrieval(
             graph, task, spans, mode="lexical")
+    named = graph_mod.named_symbols(graph, task)[:8]
+    if named:
+        # What the task names outranks what merely resembles it.
+        spans = named + [sym for sym in spans if sym not in named]
+        spans = spans[:max(12, len(named))]
+        report = graph_mod.explain_retrieval(
+            graph, task, spans, mode=report.get("mode", "lexical"))
+        report["named"] = [f"{sym.file}:{sym.name}" for sym in named]
     spans = spans or graph.symbols[:12]
     if spans and report.get("total", 0) == 0:
         report = graph_mod.explain_retrieval(

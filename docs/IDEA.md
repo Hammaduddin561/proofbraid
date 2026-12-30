@@ -366,6 +366,14 @@ asked to make it pass, one model hardcoded the expected answer and another
 edited the test, and `propose` accepted both. It now rejects both. These are
 single runs, not rates.
 
+**Does the model see the code at fault? (December 2026)** On larger projects
+the models often failed because the prompt left out the function that the task
+named. Code that a task names, or a traceback points at, now comes first.
+Checked on 32 planted bugs in h11, itsdangerous, tomlkit and jinja2 that were
+not used for tuning: the faulty line reached the prompt in 31 cases instead of
+22 when the task named the function, and in 17 instead of 12 when it held only
+the failing test's output. The second case is still weak.
+
 ### Mapping: design choice → evidence → Proofbraid's difference
 
 | Proofbraid choice | Evidence behind it | What Proofbraid does differently |
