@@ -113,6 +113,12 @@ def _ranges(lines: set[int]) -> str:
     return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in out)
 
 
+def traceable(args: list[str]) -> list[str]:
+    """Test arguments with plugins that would escape or fight a tracer off."""
+    return [*args, *(["--no-cov"] if "pytest_cov" in args else []),
+            *(["-n0"] if "xdist" in args else [])]
+
+
 def measure(root: Path, changed: dict[str, set[int]],
             run: Callable[[list[str]], tuple[int, str]] | None,
             tolerate_failures: bool = False) -> dict:
@@ -135,12 +141,8 @@ def measure(root: Path, changed: dict[str, set[int]],
         def traced(cmd: list[str]) -> tuple[int, str]:
             nonlocal seen
             python, _dash_m, *rest = cmd
-            if "pytest_cov" in rest:
-                rest.append("--no-cov")  # two tracers would fight
-            if "xdist" in rest:
-                rest.append("-n0")  # worker processes are not traced
             code, out = run([python, "-c", _TRACER, nonce,
-                             json.dumps(sorted(changed)), *rest])
+                             json.dumps(sorted(changed)), *traceable(rest)])
             for line in out.splitlines():
                 if line.startswith(f"{_MARK} {nonce} "):
                     seen = True

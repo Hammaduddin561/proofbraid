@@ -27,12 +27,13 @@ import hashlib
 import re
 import shutil
 import tempfile
+from itertools import zip_longest
 from pathlib import Path, PureWindowsPath
 
 from . import aux_calls as aux_mod
 from . import deps
 from . import graph as graph_mod
-from . import linecov
+from . import linecov, locate
 from . import providers
 from . import sandbox as sandbox_mod
 from . import store, tamper, verify
@@ -59,6 +60,8 @@ SYSTEM_PROMPT = (
 
 MAX_RETRY = 5
 RETRY_ERROR_LIMIT = 4000
+FAILING_OUTPUT_LIMIT = 3000
+LOCATE_TIMEOUT = 120  # a bug can make the suite hang
 PROMPT_FILE_CHAR_CAP = 24_000
 PROMPT_MAP_CHAR_CAP = 4_000
 PROMPT_BODY_FILE_LIMIT = 4
@@ -557,9 +560,13 @@ def build_prompt(task: str, spans: list[graph_mod.Symbol], root: Path,
 
 
 def retrieve_for_task(root: Path, task: str,
-                      graph: graph_mod.Graph | None = None) -> tuple[
+                      graph: graph_mod.Graph | None = None,
+                      suspects: list[graph_mod.Symbol] = ()) -> tuple[
         graph_mod.Graph, list[graph_mod.Symbol], dict]:
-    """Index if needed, retrieve spans, and return a measurement report."""
+    """Index if needed, retrieve spans, and return a measurement report.
+
+    ``suspects`` are functions that failing tests point at, best first.
+    """
     root = root.resolve()
     graph = graph or graph_mod.load_graph(root) or graph_mod.index_repo(root)
     stale = graph_mod.stale_files(graph, root)
@@ -576,14 +583,18 @@ def retrieve_for_task(root: Path, task: str,
         spans = graph_mod.retrieve_spans(graph, task)
         report = graph_mod.explain_retrieval(
             graph, task, spans, mode="lexical")
-    named = graph_mod.named_symbols(graph, task)[:8]
-    if named:
-        # What the task names outranks what merely resembles it.
-        spans = named + [sym for sym in spans if sym not in named]
-        spans = spans[:max(12, len(named))]
+    named = graph_mod.named_symbols(graph, task)
+    first: list[graph_mod.Symbol] = []
+    # What the task names, and what its failing tests run, outrank what
+    # merely resembles its words. Neither source is always right, so take turns.
+    for pair in zip_longest(named[:8], suspects[:8]):
+        first += [sym for sym in pair if sym is not None and sym not in first]
+    if first:
+        spans = (first + [sym for sym in spans if sym not in first])[:max(12, len(first))]
         report = graph_mod.explain_retrieval(
             graph, task, spans, mode=report.get("mode", "lexical"))
-        report["named"] = [f"{sym.file}:{sym.name}" for sym in named]
+        report["named"] = [f"{sym.file}:{sym.name}" for sym in named[:8]]
+        report["suspects"] = [f"{sym.file}:{sym.name}" for sym in suspects[:8]]
     spans = spans or graph.symbols[:12]
     if spans and report.get("total", 0) == 0:
         report = graph_mod.explain_retrieval(
@@ -592,23 +603,50 @@ def retrieve_for_task(root: Path, task: str,
     return graph, spans, report
 
 
+def _failing_now(root: Path, graph: graph_mod.Graph, sandbox: str) -> dict | None:
+    """What the current failing tests point at; None when nothing is known."""
+    if not verify.has_tests(root):
+        return None
+    try:
+        with tempfile.TemporaryDirectory(prefix="proofbraid-locate-") as tmp:
+            copy = Path(tmp) / "repo"
+            shutil.copytree(root, copy, ignore=_copy_ignore)
+            return locate.suspects(
+                copy, graph, sandbox_mod.suite_runner(
+                    copy, sandbox, timeout=LOCATE_TIMEOUT))
+    except (OSError, RuntimeError, ValueError):
+        return None  # only a hint: the proposal is verified either way
+
+
 def run_propose(root: Path, task: str, apply: bool = False,
                 provider: str = "meta", sandbox: str = "local",
                 diff: bool = True, retry: int = 1,
                 mutant_probe: int = 0,
                 allow_empty_oracle: bool = False,
-                min_coverage: float = 0, strict_tests: bool = False) -> dict:
+                min_coverage: float = 0, strict_tests: bool = False,
+                locate_fault: bool = True) -> dict:
     """Run one propose cycle with up to `retry` attempts (clamped to 1..5).
 
     Diff mode is the default (Agentless/Aider). Pass ``diff=False`` for
     full-file JSON. SEARCH/REPLACE ``edits`` are auto-detected per file.
     Returns a report dict; never raises for proposal failures — failures
-    are reported, so the CLI can print them.
+    are reported, so the CLI can print them. ``locate_fault`` runs the current
+    tests first and shows the model what the failing ones execute.
     """
     retry = max(1, min(int(retry), MAX_RETRY))
     root = root.resolve()
     graph, spans, retrieval = retrieve_for_task(root, task)
+    failing = _failing_now(root, graph, sandbox) if locate_fault else None
+    if failing:
+        graph, spans, retrieval = retrieve_for_task(
+            root, task, graph, failing["symbols"])
+        retrieval["failing_tests"] = failing["failing"]
     prompt = build_prompt(task, spans, root, graph=graph, full_bodies=not diff)
+    if failing:
+        prompt += (
+            f"\n\nTESTS THAT FAIL NOW ({failing['failing']} failing, "
+            f"{failing['passing']} passing). Fix the cause in the code; do not "
+            f"edit the tests:\n{failing['output'][-FAILING_OUTPUT_LIMIT:]}")
     mode = "diff" if diff else "full"
     system = DIFF_SYSTEM_PROMPT if diff else SYSTEM_PROMPT
 
@@ -1248,6 +1286,13 @@ def _attempt(root: Path, task: str, files, diff: bool, sandbox: str,
                         "usage": usage, "mode": mode}
             changed.append(rel)
         diff_text = _unified_diff(root, new_contents)
+        if (not diff_text and provider_used != EXTERNAL
+                and all((root / rel).is_file() for rel in new_contents)):
+            return {"ok": False,
+                    "error": "the proposal changes nothing: every new line is "
+                             "the same as the line it replaces",
+                    "provider": provider_used, "provider_attempts": attempts,
+                    "usage": usage, "mode": mode}
         content_hashes = _content_hashes(new_contents)
         evidence = _change_evidence(root, new_contents)
         unresolved = graph_mod.unresolved_references(

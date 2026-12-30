@@ -1,8 +1,47 @@
 # Proofbraid: Build Doc
 
-> Historical notes from the Oct 2026 hackathon build. Current behavior,
-> providers, and limits are in the README. This file is not kept in
-> lockstep with the code.
+> Section 0 describes the current code (December 2026, version 0.9.0).
+> Sections 1 to 11 are the record of the Oct 2026 hackathon build and are out
+> of date in places. Behavior, providers and limits are in the README.
+
+## 0. The code today
+
+```
+src/proofbraid/
+  __main__.py     command line
+  mcp_server.py   MCP server on stdio, seven tools
+  graph.py        stdlib ast indexer, call edges, retrieval, code named by a task
+  vectors.py      hashed TF-IDF vectors, fused with lexical search
+  eval_retrieve.py  offline retrieval scores on frozen fixtures
+  locate.py       which code failing tests run and passing tests do not
+  propose.py      retrieve, locate, prompt, stage in a copy, verify, record
+  check.py        the same gate for a diff or for edits already on disk
+  patch.py        strict parser for external diffs
+  verify.py       compile, lint, tests, and what counts as a pass
+  sandbox.py      local, bubblewrap or Modal (not configured) runners
+  tamper.py       changes that touch or target the tests
+  deps.py         declared and installed dependencies
+  linecov.py      were the changed lines executed
+  store.py        hypotheses and evictions
+  providers.py    OpenAI compatible client; meta_client.py holds Meta's preset
+  aux_calls.py    optional one line summaries
+  daemon.py       reindex on file change
+```
+
+How a `propose` run flows: `retrieve_for_task` ranks code, `locate.suspects`
+runs the tests in a copy and adds what the failing ones point at,
+`build_prompt` packs it, the provider answers, `_attempt` stages the answer in a
+fresh copy and verifies it, and only a pass with `--apply` writes to the repo.
+
+Working on it:
+
+```bash
+python -m unittest discover -s tests    # no key, no network, no packages needed
+proofbraid check . --base origin/main   # the tool on its own change
+```
+
+CI runs the suite on Python 3.10, 3.12 and 3.13. With pytest installed, a few
+more tests run. New code must stay within the standard library.
 
 Submission target: Meta Global AI Developer Hackathon, Indie Dev Track.
 Deadline: Nov 4, 9:00 PM ET = Nov 5, 7:30 AM IST. Our target: Nov 4 evening IST.
