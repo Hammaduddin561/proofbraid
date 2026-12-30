@@ -616,6 +616,12 @@ def is_hook_rel(rel: str) -> bool:
     return name.endswith(".pth")
 
 
+def is_test_config_rel(rel: str) -> bool:
+    """True for files that hold nothing but pytest configuration."""
+    return Path(rel.replace("\\", "/")).name in {
+        "pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml"}
+
+
 def is_test_rel(rel: str) -> bool:
     """True for files that can change what the test suite accepts.
 
@@ -626,7 +632,7 @@ def is_test_rel(rel: str) -> bool:
     """
     path = Path(rel.replace("\\", "/"))
     name = path.name.lower()
-    if is_hook_rel(rel):
+    if is_hook_rel(rel) or is_test_config_rel(rel):
         return True
     if name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py")):
         return True

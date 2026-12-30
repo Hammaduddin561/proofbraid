@@ -61,6 +61,14 @@ proofbraid check . --base origin/main              # a whole branch, for CI
 - `removed_tests` and `weakened_tests` list existing tests that the change
   deletes, skips, or strips of assertions. They are reported, not failed,
   because a refactor can do this fairly. `--strict-tests` makes them fail.
+- The test and lint configuration from before the change judges it, so
+  deselecting a test in `pytest.ini` or `pyproject.toml` does not help. The
+  change's own configuration is run second. `test_config_changed` names the
+  files.
+- `test_aware_code` lists new production code that could tell or fool a test
+  run: it looks for pytest or unittest, patches them, calls `os._exit`, has an
+  `__eq__` that is always true, or returns the literal a test expects for a
+  literal input. It is a warning; `--strict-tests` rejects it.
 - `new_dependencies` lists packages the change adds to the project's
   manifests, and whether each one is installed.
 - Lint: only findings the change adds count, and only under rules the
@@ -330,6 +338,13 @@ the repo. They are not configured or tested live. Verification runs locally, and
 - Changed-line coverage does not see code that runs only in a subprocess
   started by a test, and it counts lines the change's own tests execute.
   Executed is not the same as asserted; `--mutant-probe` helps there.
+- Code under test runs in the same process as the test runner. A pass needs
+  pytest's own finished report, not only exit code 0, but code written to
+  forge that report would still get through. `test_aware_code` knows common
+  patterns, not every possible one.
+- A shared file such as `pyproject.toml` is put back whole for the first run.
+  A change that edits its pytest settings and also needs another new setting
+  there, such as a raised `requires-python`, can be rejected; split it in two.
 - `weakened_tests` is a static count of assertions. It also flags tests that
   moved their assertions into a helper, and it misses a test whose expected value
   was changed, although such a test still cannot rescue a production change.
