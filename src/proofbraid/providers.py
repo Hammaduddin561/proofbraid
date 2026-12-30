@@ -27,6 +27,7 @@ a clean configuration error, never a guessed ID.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -146,17 +147,25 @@ def parse_json_object(content: str) -> dict:
 
 
 def chat_json(provider: str, system_prompt: str, user_prompt: str,
-               timeout: int = 120) -> dict:
+              timeout: float | None = None) -> dict:
     """Ask a provider for a JSON object. Returns the parsed object.
 
     Raises ProviderError on any failure, so a caller never mistakes a
-    failure for a proposal.
+    failure for a proposal. ``timeout`` defaults to ``PROOFBRAID_TIMEOUT``
+    seconds, or 120.
     """
     if provider not in PROVIDERS:
         raise ProviderError(
             f"unknown provider {provider!r}; known: {', '.join(PROVIDERS)}"
         )
     base_url, key, model = _config(provider)
+    if timeout is None:
+        try:
+            timeout = float(os.environ.get("PROOFBRAID_TIMEOUT", "").strip() or 120)
+        except ValueError:
+            timeout = 0
+        if not 0 < timeout < float("inf"):
+            raise ProviderError("PROOFBRAID_TIMEOUT must be a positive number of seconds")
     payload = {
         "model": model,
         "messages": [
@@ -182,8 +191,14 @@ def chat_json(provider: str, system_prompt: str, user_prompt: str,
             f"{provider}: HTTP {exc.code}: "
             f"{exc.read().decode('utf-8', errors='replace')[:500]}"
         ) from exc
-    except urllib.error.URLError as exc:
+    except TimeoutError as exc:
+        raise ProviderError(
+            f"{provider}: no answer from {model} within {timeout:g}s; set "
+            f"PROOFBRAID_TIMEOUT higher or use a faster model") from exc
+    except (OSError, http.client.HTTPException) as exc:  # includes URLError
         raise ProviderError(f"{provider}: could not reach API: {exc}") from exc
+    except ValueError as exc:
+        raise ProviderError(f"{provider}: response is not JSON: {exc}") from exc
     usage = body.get("usage")
     if isinstance(usage, dict):
         LAST_USAGE.clear()
